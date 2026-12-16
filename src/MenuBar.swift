@@ -131,7 +131,7 @@ private struct PopoverView: View {
                                                 Capsule().fill(Color.primary.opacity(0.11))
                                                 if f > 0 { Capsule().fill(pctColor(cl)).frame(width: min(w, f)) }
                                             }
-                                        }.frame(minWidth: 96, maxHeight: 5)
+                                        }.frame(height: 5).frame(minWidth: 96)
                                         Text(String(format: "%.1f%%", q.usedPct)).font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(pctColor(q.usedPct)).frame(width: 42, alignment: .trailing)
                                         Text(pctOnly ? (q.reset ?? "") : q.detail)
                                             .font(.system(size: 10.5, design: pctOnly ? .default : .monospaced))
