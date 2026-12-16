@@ -1,0 +1,1478 @@
+#!/usr/bin/env bun
+import { Database } from "bun:sqlite";
+import { readdir, stat, copyFile, mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+
+const HOME = homedir();
+const TIMEOUT_MS = 6000;
+const FIREFOX_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:146.0) Gecko/20100101 Firefox/146.0";
+
+const AUGMENT_MONTHLY_LIMIT_USD: number | null = (() => {
+  const raw = process.env.AUGMENT_MONTHLY_LIMIT_USD;
+  if (!raw) return null;
+  const v = Number(raw);
+  return Number.isFinite(v) && v > 0 ? v : null;
+})();
+
+type ProviderId =
+  | "claude"
+  | "devin"
+  | "augment"
+  | "codex"
+  | "antigravity"
+  | "grok"
+  | "opencode";
+
+interface QuotaRow {
+  label: string;
+  usedPct: number;
+  detail: string;
+  reset?: string;
+}
+
+interface ProviderResult {
+  id: ProviderId;
+  name: string;
+  tag?: string;
+  status?: "active" | "depleted";
+  quotas: QuotaRow[];
+  summary?: string;
+  subline?: string;
+  source?: string;
+  ms: number;
+  error?: string;
+}
+
+// --- CLI args & ANSI styling ---
+
+const args = process.argv.slice(2);
+const wantHelp = args.includes("-h") || args.includes("--help");
+const wantJson = args.includes("--json");
+const noColor =
+  args.includes("--no-color") ||
+  Boolean(process.env.NO_COLOR) ||
+  !process.stdout.isTTY;
+
+function getOnlyFilter(): Set<string> | null {
+  const idx = args.findIndex((a) => a === "--only" || a.startsWith("--only="));
+  if (idx === -1) return null;
+  const raw = args[idx].includes("=")
+    ? args[idx].split("=")[1]
+    : args[idx + 1] ?? "";
+  const items = raw
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  return items.length ? new Set(items) : null;
+}
+
+if (wantHelp) {
+  console.log(`ai-usage - check Claude, Devin, Augment, Codex, Antigravity, Grok, and OpenCode usage
+
+Usage:
+  ai-usage [options]
+
+Options:
+  --only <list>   Comma-separated providers (claude,devin,augment,codex,antigravity,grok,opencode)
+  --json          Output structured JSON
+  --no-color      Disable ANSI colors
+  -h, --help      Show this help
+
+Environment:
+  AUGMENT_MONTHLY_LIMIT_USD   Optional monthly USD cap for Augment percentage bar`);
+  process.exit(0);
+}
+
+const c = (code: string, text: string) =>
+  noColor ? text : `\x1b[${code}m${text}\x1b[0m`;
+
+const bold = (s: string) => c("1", s);
+const dim = (s: string) => c("2", s);
+const gray = (s: string) => c("90", s);
+const green = (s: string) => c("32", s);
+const yellow = (s: string) => c("33", s);
+const red = (s: string) => c("31", s);
+const cyan = (s: string) => c("36", s);
+const magenta = (s: string) => c("35", s);
+const blue = (s: string) => c("34", s);
+const white = (s: string) => c("37", s);
+
+function pctColor(pct: number): (s: string) => string {
+  if (pct >= 85) return red;
+  if (pct >= 65) return yellow;
+  return green;
+}
+
+function renderBar(pct: number, width = 20): string {
+  const clamped = Math.max(0, Math.min(100, pct));
+  const filled = Math.round((clamped / 100) * width);
+  if (filled === 0 && clamped > 0) {
+    return pctColor(clamped)("╸") + gray("─".repeat(width - 1));
+  }
+  const empty = width - filled;
+  return pctColor(clamped)("━".repeat(filled)) + gray("─".repeat(empty));
+}
+
+function stripAnsi(s: string): string {
+  return s.replace(/\x1b\[[0-9;]*m/g, "");
+}
+
+function formatReset(isoOrUnix?: string | number | null): string | undefined {
+  if (isoOrUnix == null) return undefined;
+  const ts =
+    typeof isoOrUnix === "number"
+      ? isoOrUnix > 1e12
+        ? isoOrUnix
+        : isoOrUnix * 1000
+      : Date.parse(isoOrUnix);
+  if (!Number.isFinite(ts)) return undefined;
+  const diffMs = ts - Date.now();
+  if (diffMs <= 0) return "resets soon";
+  const mins = Math.floor(diffMs / 60000);
+  const hours = Math.floor(mins / 60);
+  const days = Math.floor(hours / 24);
+  if (days >= 2) {
+    const d = new Date(ts);
+    const mon = d.toLocaleString("en-US", { month: "short" });
+    return `resets ${mon} ${d.getDate()} (${days}d)`;
+  }
+  if (hours >= 1) {
+    const remM = mins % 60;
+    return remM ? `resets in ${hours}h ${remM}m` : `resets in ${hours}h`;
+  }
+  return `resets in ${Math.max(1, mins)}m`;
+}
+
+function formatUsd(n: number): string {
+  return `$${n.toFixed(2)}`;
+}
+
+function formatTokens(n: number): string {
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+  return String(n);
+}
+
+// --- Shared Firefox cookie reader (single temp copy per run, no Keychain prompts) ---
+
+let firefoxCookiesCache: Promise<
+  Array<{ host: string; name: string; value: string }>
+> | null = null;
+
+function loadAllFirefoxCookies(): Promise<
+  Array<{ host: string; name: string; value: string }>
+> {
+  if (firefoxCookiesCache) return firefoxCookiesCache;
+  firefoxCookiesCache = (async () => {
+    const profilesDir = join(
+      HOME,
+      "Library/Application Support/Firefox/Profiles",
+    );
+    if (!existsSync(profilesDir)) return [];
+
+    const entries = await readdir(profilesDir);
+    const candidates: { path: string; mtime: number }[] = [];
+    await Promise.all(
+      entries.map(async (name) => {
+        const p = join(profilesDir, name, "cookies.sqlite");
+        try {
+          const st = await stat(p);
+          candidates.push({ path: p, mtime: st.mtimeMs });
+        } catch {
+          // profile has no cookies.sqlite
+        }
+      }),
+    );
+    candidates.sort((a, b) => b.mtime - a.mtime);
+
+    for (const cand of candidates) {
+      const dir = await mkdtemp(join(tmpdir(), "ai-usage-ff-"));
+      try {
+        const dst = join(dir, "cookies.sqlite");
+        await copyFile(cand.path, dst);
+        await Promise.all(
+          ["-wal", "-shm"].map(async (ext) => {
+            const src = cand.path + ext;
+            if (existsSync(src)) await copyFile(src, dst + ext);
+          }),
+        );
+        const db = new Database(dst, { readonly: true });
+        try {
+          const rows = db
+            .query<{ host: string; name: string; value: string }, []>(
+              `SELECT host, name, value FROM moz_cookies
+               WHERE host IN (
+                 'claude.ai', '.claude.ai',
+                 'app.augmentcode.com', '.augmentcode.com',
+                 'chatgpt.com', '.chatgpt.com',
+                 'grok.com', '.grok.com'
+               )`,
+            )
+            .all();
+          if (rows.length > 0) return rows;
+        } finally {
+          db.close();
+        }
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    }
+    return [];
+  })();
+  return firefoxCookiesCache;
+}
+
+async function readFirefoxCookies(
+  hosts: string[],
+): Promise<Map<string, string>> {
+  const hostSet = new Set(hosts);
+  const rows = await loadAllFirefoxCookies();
+  const map = new Map<string, string>();
+  for (const r of rows) {
+    if (hostSet.has(r.host)) map.set(r.name, r.value);
+  }
+  return map;
+}
+
+function cookieHeader(map: Map<string, string>): string {
+  return [...map.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+}
+
+// --- 1. Claude ---
+
+async function readClaudeKeychainOAuth(): Promise<{
+  accessToken: string;
+  expiresAt?: number;
+  subscriptionType?: string;
+} | null> {
+  try {
+    const proc = Bun.spawn(
+      [
+        "security",
+        "find-generic-password",
+        "-s",
+        "Claude Code-credentials",
+        "-w",
+      ],
+      { stdout: "pipe", stderr: "ignore" },
+    );
+    const out = await new Response(proc.stdout).text();
+    const code = await proc.exited;
+    if (code !== 0 || !out.trim()) return null;
+    const parsed = JSON.parse(out.trim());
+    const oauth = parsed.claudeAiOauth ?? parsed;
+    if (!oauth?.accessToken) return null;
+    return {
+      accessToken: oauth.accessToken,
+      expiresAt: oauth.expiresAt,
+      subscriptionType: oauth.subscriptionType,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseClaudeUsagePayload(
+  data: any,
+  tag: string | undefined,
+  source: string,
+  ms: number,
+): ProviderResult {
+  const quotas: QuotaRow[] = [];
+
+  const addWindow = (label: string, obj: any) => {
+    if (!obj || obj.utilization == null) return;
+    const pct = Number(obj.utilization);
+    quotas.push({
+      label,
+      usedPct: pct,
+      detail: `${pct.toFixed(0)}% used`,
+      reset: formatReset(obj.resets_at),
+    });
+  };
+
+  addWindow("5h window", data.five_hour);
+  addWindow("7d window", data.seven_day);
+  addWindow("7d opus", data.seven_day_opus);
+  addWindow("7d sonnet", data.seven_day_sonnet);
+
+  const extra = data.extra_usage;
+  if (extra?.is_enabled && extra.monthly_limit != null) {
+    const div = 10 ** (extra.decimal_places ?? 2);
+    const used = Number(extra.used_credits ?? 0) / div;
+    const limit = Number(extra.monthly_limit) / div;
+    const pct =
+      extra.utilization != null
+        ? Number(extra.utilization)
+        : limit > 0
+          ? (used / limit) * 100
+          : 0;
+    quotas.push({
+      label: "Monthly",
+      usedPct: pct,
+      detail: `${formatUsd(used)} / ${formatUsd(limit)}`,
+      reset: "monthly cycle",
+    });
+  } else if (data.spend?.enabled && data.spend.limit?.amount_minor != null) {
+    const exp = data.spend.limit.exponent ?? 2;
+    const used = Number(data.spend.used?.amount_minor ?? 0) / 10 ** exp;
+    const limit = Number(data.spend.limit.amount_minor) / 10 ** exp;
+    const pct =
+      data.spend.percent != null
+        ? Number(data.spend.percent)
+        : limit > 0
+          ? (used / limit) * 100
+          : 0;
+    quotas.push({
+      label: "Monthly",
+      usedPct: pct,
+      detail: `${formatUsd(used)} / ${formatUsd(limit)}`,
+      reset: "monthly cycle",
+    });
+  }
+
+  return {
+    id: "claude",
+    name: "Claude",
+    tag,
+    status: "active",
+    quotas,
+    summary: quotas.length === 0 ? "No active quota windows reported" : undefined,
+    source,
+    ms,
+  };
+}
+
+async function fetchClaude(): Promise<ProviderResult> {
+  const t0 = performance.now();
+
+  const oauth = await readClaudeKeychainOAuth();
+  if (oauth && (!oauth.expiresAt || oauth.expiresAt > Date.now() + 30_000)) {
+    try {
+      const res = await fetch("https://api.anthropic.com/api/oauth/usage", {
+        headers: {
+          Authorization: `Bearer ${oauth.accessToken}`,
+          "anthropic-beta": "oauth-2025-04-20",
+          "User-Agent": "claude-code/2.1",
+        },
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const tag = oauth.subscriptionType
+          ? oauth.subscriptionType.charAt(0).toUpperCase() +
+            oauth.subscriptionType.slice(1)
+          : undefined;
+        return parseClaudeUsagePayload(
+          data,
+          tag,
+          "oauth",
+          Math.round(performance.now() - t0),
+        );
+      }
+    } catch {
+      // fall through to Firefox cookies
+    }
+  }
+
+  try {
+    const cookies = await readFirefoxCookies(["claude.ai", ".claude.ai"]);
+    if (!cookies.has("sessionKey")) {
+      return {
+        id: "claude",
+        name: "Claude",
+        quotas: [],
+        ms: Math.round(performance.now() - t0),
+        error: "No valid OAuth token or Firefox claude.ai session found",
+      };
+    }
+
+    const headers = {
+      Cookie: cookieHeader(cookies),
+      Accept: "application/json",
+      "User-Agent": FIREFOX_UA,
+    };
+
+    let orgId = cookies.get("lastActiveOrg");
+    let tag: string | undefined;
+
+    const orgsPromise = fetch("https://claude.ai/api/organizations", {
+      headers,
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null);
+
+    if (!orgId) {
+      const orgs = (await orgsPromise) as any[] | null;
+      orgId = orgs?.[0]?.uuid;
+      if (!orgId) {
+        return {
+          id: "claude",
+          name: "Claude",
+          quotas: [],
+          ms: Math.round(performance.now() - t0),
+          error: "Could not resolve Claude organization ID",
+        };
+      }
+    }
+
+    const [usageRes, orgs] = await Promise.all([
+      fetch(`https://claude.ai/api/organizations/${orgId}/usage`, {
+        headers,
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      }),
+      orgsPromise,
+    ]);
+
+    if (!usageRes.ok) {
+      return {
+        id: "claude",
+        name: "Claude",
+        quotas: [],
+        ms: Math.round(performance.now() - t0),
+        error: `HTTP ${usageRes.status} from claude.ai (sign in again in Firefox)`,
+      };
+    }
+
+    const data = await usageRes.json();
+    if (Array.isArray(orgs)) {
+      const org = orgs.find((o: any) => o.uuid === orgId) ?? orgs[0];
+      if (org) {
+        const tier = String(org.rate_limit_tier ?? "").includes("enterprise")
+          ? "Enterprise"
+          : org.billing_type || undefined;
+        tag = [org.name, tier].filter(Boolean).join(" · ");
+      }
+    }
+
+    return parseClaudeUsagePayload(
+      data,
+      tag,
+      "firefox",
+      Math.round(performance.now() - t0),
+    );
+  } catch (err: any) {
+    return {
+      id: "claude",
+      name: "Claude",
+      quotas: [],
+      ms: Math.round(performance.now() - t0),
+      error: err?.message ?? String(err),
+    };
+  }
+}
+
+// --- 2. Devin ---
+
+function parseSimpleToml(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#") || line.startsWith("[")) continue;
+    const eq = line.indexOf("=");
+    if (eq === -1) continue;
+    const k = line.slice(0, eq).trim();
+    let v = line.slice(eq + 1).trim();
+    if (
+      (v.startsWith('"') && v.endsWith('"')) ||
+      (v.startsWith("'") && v.endsWith("'"))
+    ) {
+      v = v.slice(1, -1);
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+async function fetchDevin(): Promise<ProviderResult> {
+  const t0 = performance.now();
+  const credPath = join(HOME, ".local/share/devin/credentials.toml");
+  if (!existsSync(credPath)) {
+    return {
+      id: "devin",
+      name: "Devin",
+      quotas: [],
+      ms: Math.round(performance.now() - t0),
+      error: "Missing ~/.local/share/devin/credentials.toml",
+    };
+  }
+
+  try {
+    const creds = parseSimpleToml(await Bun.file(credPath).text());
+    const apiKey = creds.windsurf_api_key;
+    const apiServer = (
+      creds.api_server_url || "https://server.codeium.com"
+    ).replace(/\/$/, "");
+    if (!apiKey) {
+      return {
+        id: "devin",
+        name: "Devin",
+        quotas: [],
+        ms: Math.round(performance.now() - t0),
+        error: "No windsurf_api_key in credentials.toml",
+      };
+    }
+
+    const res = await fetch(
+      `${apiServer}/exa.seat_management_pb.SeatManagementService/GetUserStatus`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Connect-Protocol-Version": "1",
+        },
+        body: JSON.stringify({
+          metadata: {
+            apiKey,
+            ideName: "devin",
+            ideVersion: "3000.17.20",
+            extensionName: "devin",
+            extensionVersion: "3000.17.20",
+          },
+        }),
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      },
+    );
+
+    if (!res.ok) {
+      return {
+        id: "devin",
+        name: "Devin",
+        quotas: [],
+        ms: Math.round(performance.now() - t0),
+        error: `HTTP ${res.status} from Devin status API`,
+      };
+    }
+
+    const data: any = await res.json();
+    const ps = data?.userStatus?.planStatus ?? {};
+    const pi = ps.planInfo ?? {};
+    const di = pi.devinInfo ?? {};
+
+    const org = di.accountDisplayName;
+    const tier = pi.isEnterprise ? "Enterprise" : pi.planName;
+    const tag = [org, tier].filter(Boolean).join(" · ") || undefined;
+
+    const quotas: QuotaRow[] = [];
+
+    const acuLimit = Number(ps.acuLimit ?? ps.primaryAcuLimit ?? 0);
+    const acuUsed = Number(ps.acuConsumed ?? 0);
+    if (acuLimit > 0) {
+      quotas.push({
+        label: "Cycle ACUs",
+        usedPct: (acuUsed / acuLimit) * 100,
+        detail: `${acuUsed.toFixed(2)} / ${acuLimit} ACUs`,
+        reset: formatReset(ps.planEnd),
+      });
+    }
+
+    if (ps.dailyQuotaRemainingPercent != null) {
+      const usedPct = Math.max(0, 100 - Number(ps.dailyQuotaRemainingPercent));
+      quotas.push({
+        label: "Daily",
+        usedPct,
+        detail: `${usedPct.toFixed(0)}% used`,
+        reset: formatReset(ps.dailyQuotaResetAtUnix),
+      });
+    }
+
+    if (ps.weeklyQuotaRemainingPercent != null) {
+      const usedPct = Math.max(0, 100 - Number(ps.weeklyQuotaRemainingPercent));
+      quotas.push({
+        label: "Weekly",
+        usedPct,
+        detail: `${usedPct.toFixed(0)}% used`,
+        reset: formatReset(ps.weeklyQuotaResetAtUnix),
+      });
+    }
+
+    return {
+      id: "devin",
+      name: "Devin",
+      tag,
+      status: "active",
+      quotas,
+      summary: quotas.length === 0 ? "No active quota data" : undefined,
+      source: "devin-rpc",
+      ms: Math.round(performance.now() - t0),
+    };
+  } catch (err: any) {
+    return {
+      id: "devin",
+      name: "Devin",
+      quotas: [],
+      ms: Math.round(performance.now() - t0),
+      error: err?.message ?? String(err),
+    };
+  }
+}
+
+// --- 3. Augment Code ---
+
+function cleanAugmentModel(raw: string): string {
+  return raw
+    .replace(/-1m-v\d+.*$/, "")
+    .replace(/-v\d+-.*$/, "")
+    .replace(/-agent$/, "");
+}
+
+async function scanAugmentSessions(): Promise<{
+  monthUsd: number;
+  todayUsd: number;
+  monthCredits: number;
+  monthTokens: number;
+  monthTurns: number;
+  byModel: Map<string, number>;
+}> {
+  const roots = [
+    join(HOME, ".local/share/augment/sessions-v2"),
+    join(HOME, ".augment/sessions-v2"),
+  ].filter((p) => existsSync(p));
+
+  const now = new Date();
+  const monthStartMs = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+  const todayStartMs = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+  ).getTime();
+
+  const files: string[] = [];
+  await Promise.all(
+    roots.map(async (root) => {
+      const dirs = await readdir(root);
+      await Promise.all(
+        dirs.map(async (d) => {
+          const dp = join(root, d);
+          let entries: string[];
+          try {
+            entries = await readdir(dp);
+          } catch {
+            return;
+          }
+          await Promise.all(
+            entries
+              .filter((f) => f.endsWith(".jsonl"))
+              .map(async (f) => {
+                const fp = join(dp, f);
+                try {
+                  const st = await stat(fp);
+                  if (st.mtimeMs >= monthStartMs) files.push(fp);
+                } catch {
+                  // ignore vanished file
+                }
+              }),
+          );
+        }),
+      );
+    }),
+  );
+
+  const seenTx = new Set<string>();
+  let monthUsd = 0;
+  let todayUsd = 0;
+  let monthCredits = 0;
+  let monthTokens = 0;
+  let monthTurns = 0;
+  const byModel = new Map<string, number>();
+
+  const contents = await Promise.all(
+    files.map((fp) => Bun.file(fp).text().catch(() => "")),
+  );
+
+  for (const text of contents) {
+    if (!text) continue;
+    for (const line of text.split("\n")) {
+      if (!line.includes('"usage"') && !line.includes('"billingMetadata"')) {
+        continue;
+      }
+      let obj: any;
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const msg = obj?.message;
+      if (!msg || typeof msg !== "object" || !msg.usage) continue;
+
+      const tsMs = obj.timestamp ? Date.parse(obj.timestamp) : NaN;
+      if (!Number.isFinite(tsMs) || tsMs < monthStartMs) continue;
+
+      const bm = msg.billingMetadata ?? obj.billingMetadata;
+      const txId = bm?.transaction_id;
+      if (txId) {
+        if (seenTx.has(txId)) continue;
+        seenTx.add(txId);
+      }
+
+      const cost =
+        bm?.cost_usd != null
+          ? Number(bm.cost_usd)
+          : Number(msg.usage?.cost?.total ?? 0);
+      const credits = Number(bm?.credits_consumed ?? 0);
+      const tokens = Number(msg.usage?.totalTokens ?? 0);
+
+      if (Number.isFinite(cost)) {
+        monthUsd += cost;
+        if (tsMs >= todayStartMs) todayUsd += cost;
+        const model = cleanAugmentModel(
+          String(msg.model ?? bm?.effective_model_name ?? "unknown"),
+        );
+        byModel.set(model, (byModel.get(model) ?? 0) + cost);
+      }
+      if (Number.isFinite(credits)) monthCredits += credits;
+      if (Number.isFinite(tokens)) monthTokens += tokens;
+      monthTurns += 1;
+    }
+  }
+
+  return {
+    monthUsd,
+    todayUsd,
+    monthCredits,
+    monthTokens,
+    monthTurns,
+    byModel,
+  };
+}
+
+async function fetchAugment(): Promise<ProviderResult> {
+  const t0 = performance.now();
+  const sessPaths = [
+    join(HOME, ".local/share/augment/session.json"),
+    join(HOME, ".augment/session.json"),
+  ];
+  const sessPath = sessPaths.find((p) => existsSync(p));
+
+  let session: { accessToken?: string; tenantURL?: string } | null = null;
+  if (sessPath) {
+    try {
+      session = JSON.parse(await Bun.file(sessPath).text());
+    } catch {
+      session = null;
+    }
+  }
+
+  const tenantUrl = session?.tenantURL?.replace(/\/$/, "");
+  const token = session?.accessToken;
+
+  const subPromise =
+    tenantUrl && token
+      ? fetch(`${tenantUrl}/subscription-info`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: "{}",
+          signal: AbortSignal.timeout(TIMEOUT_MS),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null)
+      : Promise.resolve(null);
+
+  const webCreditsPromise = AUGMENT_MONTHLY_LIMIT_USD
+    ? Promise.resolve(null)
+    : readFirefoxCookies(["app.augmentcode.com", ".augmentcode.com"])
+        .then(async (cookies) => {
+          if (cookies.size === 0) return null;
+          const res = await fetch("https://app.augmentcode.com/api/credits", {
+            headers: {
+              Cookie: cookieHeader(cookies),
+              Accept: "application/json",
+              "User-Agent": FIREFOX_UA,
+            },
+            signal: AbortSignal.timeout(3000),
+          });
+          return res.ok ? res.json() : null;
+        })
+        .catch(() => null);
+
+  const [sub, webCredits, local] = await Promise.all([
+    subPromise,
+    webCreditsPromise,
+    scanAugmentSessions(),
+  ]);
+
+  const quotas: QuotaRow[] = [];
+  if (webCredits && typeof webCredits === "object") {
+    const used = Number(
+      (webCredits as any).creditsUsed ?? (webCredits as any).used ?? NaN,
+    );
+    const remaining = Number(
+      (webCredits as any).creditsRemaining ??
+        (webCredits as any).remaining ??
+        NaN,
+    );
+    const total = Number(
+      (webCredits as any).totalCredits ??
+        (webCredits as any).includedCredits ??
+        (Number.isFinite(used) && Number.isFinite(remaining)
+          ? used + remaining
+          : NaN),
+    );
+    if (Number.isFinite(used) && Number.isFinite(total) && total > 0) {
+      quotas.push({
+        label: "Credits",
+        usedPct: (used / total) * 100,
+        detail: `${used.toLocaleString()} / ${total.toLocaleString()} credits`,
+        reset: formatReset((webCredits as any).resetAt),
+      });
+    }
+  }
+
+  if (quotas.length === 0 && AUGMENT_MONTHLY_LIMIT_USD != null) {
+    const pct = (local.monthUsd / AUGMENT_MONTHLY_LIMIT_USD) * 100;
+    quotas.push({
+      label: "Monthly",
+      usedPct: pct,
+      detail: `${formatUsd(local.monthUsd)} / ${formatUsd(AUGMENT_MONTHLY_LIMIT_USD)}`,
+      reset: "monthly cycle",
+    });
+  }
+
+  const activeSub = (sub as any)?.subscription?.ActiveSubscription;
+  const depleted = Boolean(activeSub?.usage_balance_depleted);
+  const status: "active" | "depleted" | undefined = activeSub
+    ? depleted
+      ? "depleted"
+      : "active"
+    : undefined;
+
+  const topModels = [...local.byModel.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([m, cost]) => `${m} ${formatUsd(cost)}`);
+
+  const summary =
+    quotas.length === 0 && local.monthTurns > 0
+      ? `${formatUsd(local.monthUsd)} this month  ·  ${formatUsd(local.todayUsd)} today  ·  ${formatTokens(local.monthTokens)} tokens`
+      : undefined;
+
+  const subParts =
+    quotas.length > 0
+      ? [
+          `${formatUsd(local.todayUsd)} today`,
+          `${formatTokens(local.monthTokens)} tokens`,
+          ...topModels,
+        ]
+      : topModels;
+
+  const tag = activeSub ? (quotas.length > 0 ? "Plan" : "Metered") : undefined;
+
+  return {
+    id: "augment",
+    name: "Augment",
+    tag,
+    status,
+    quotas,
+    summary,
+    subline: subParts.length ? subParts.join("  ·  ") : undefined,
+    source: webCredits ? "web+local" : activeSub ? "api+local" : "local",
+    ms: Math.round(performance.now() - t0),
+    error:
+      !activeSub && !webCredits && local.monthTurns === 0
+        ? "No Augment session or local logs found"
+        : undefined,
+  };
+}
+
+// --- 4. Codex / ChatGPT ---
+
+async function fetchCodex(): Promise<ProviderResult> {
+  const t0 = performance.now();
+  try {
+    const cookies = await readFirefoxCookies(["chatgpt.com", ".chatgpt.com"]);
+    if (cookies.size === 0) {
+      return {
+        id: "codex",
+        name: "Codex",
+        quotas: [],
+        ms: Math.round(performance.now() - t0),
+        error: "No Firefox chatgpt.com session found",
+      };
+    }
+
+    const ck = cookieHeader(cookies);
+    const sessRes = await fetch("https://chatgpt.com/api/auth/session", {
+      headers: { Cookie: ck, Accept: "application/json", "User-Agent": FIREFOX_UA },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    if (!sessRes.ok) {
+      return {
+        id: "codex",
+        name: "Codex",
+        quotas: [],
+        ms: Math.round(performance.now() - t0),
+        error: `HTTP ${sessRes.status} from chatgpt.com`,
+      };
+    }
+    const sess: any = await sessRes.json();
+    const accessToken = sess?.accessToken;
+    if (!accessToken) {
+      return {
+        id: "codex",
+        name: "Codex",
+        quotas: [],
+        ms: Math.round(performance.now() - t0),
+        error: "Signed out of chatgpt.com in Firefox",
+      };
+    }
+
+    const usageRes = await fetch("https://chatgpt.com/backend-api/wham/usage", {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Cookie: ck,
+        Accept: "application/json",
+        "User-Agent": FIREFOX_UA,
+      },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    if (!usageRes.ok) {
+      return {
+        id: "codex",
+        name: "Codex",
+        quotas: [],
+        ms: Math.round(performance.now() - t0),
+        error: `HTTP ${usageRes.status} from ChatGPT usage API`,
+      };
+    }
+    const u: any = await usageRes.json();
+    const planRaw = String(u.plan_type ?? sess?.account?.planType ?? "");
+    const plan = planRaw
+      ? planRaw.charAt(0).toUpperCase() + planRaw.slice(1)
+      : undefined;
+    const tag = ["ChatGPT", plan].filter(Boolean).join(" · ");
+
+    const quotas: QuotaRow[] = [];
+    const rl = u.rate_limit;
+    if (rl?.primary_window) {
+      const pct = Number(rl.primary_window.used_percent ?? 0);
+      const hrs = Math.round(Number(rl.primary_window.limit_window_seconds ?? 18000) / 3600);
+      quotas.push({
+        label: `${hrs}h window`,
+        usedPct: pct,
+        detail: `${pct.toFixed(0)}% used`,
+        reset: formatReset(rl.primary_window.reset_at),
+      });
+    }
+    if (rl?.secondary_window) {
+      const pct = Number(rl.secondary_window.used_percent ?? 0);
+      const days = Math.round(Number(rl.secondary_window.limit_window_seconds ?? 604800) / 86400);
+      quotas.push({
+        label: days === 7 ? "Weekly" : `${days}d window`,
+        usedPct: pct,
+        detail: `${pct.toFixed(0)}% used`,
+        reset: formatReset(rl.secondary_window.reset_at),
+      });
+    }
+
+    return {
+      id: "codex",
+      name: "Codex",
+      tag,
+      status: rl?.limit_reached ? "depleted" : "active",
+      quotas,
+      summary: quotas.length === 0 ? "No active quota windows" : undefined,
+      source: "firefox",
+      ms: Math.round(performance.now() - t0),
+    };
+  } catch (err: any) {
+    return {
+      id: "codex",
+      name: "Codex",
+      quotas: [],
+      ms: Math.round(performance.now() - t0),
+      error: err?.message ?? String(err),
+    };
+  }
+}
+
+// --- 5. Antigravity ---
+
+function shortAgLabel(id: string, fallback: string): string {
+  switch (id) {
+    case "gemini-5h":
+      return "Gemini 5h";
+    case "gemini-weekly":
+      return "Gemini 7d";
+    case "3p-5h":
+      return "3P 5h";
+    case "3p-weekly":
+      return "3P 7d";
+    default:
+      return fallback;
+  }
+}
+
+async function fetchAntigravity(): Promise<ProviderResult> {
+  const t0 = performance.now();
+  const cachePath = join(HOME, ".local/t3/caches/antigravity.json");
+
+  if (existsSync(cachePath)) {
+    try {
+      const cached: any = JSON.parse(await Bun.file(cachePath).text());
+      const checkedAt = Date.parse(
+        cached?.usageLimits?.checkedAt ?? cached?.checkedAt ?? "",
+      );
+      const windows = cached?.usageLimits?.windows;
+      if (
+        Array.isArray(windows) &&
+        windows.length > 0 &&
+        Number.isFinite(checkedAt) &&
+        Date.now() - checkedAt < 20 * 60_000
+      ) {
+        const quotas: QuotaRow[] = windows.map((w: any) => {
+          const pct = Number(w.usedPercent ?? 0);
+          return {
+            label: shortAgLabel(String(w.id ?? ""), String(w.label ?? "Quota")),
+            usedPct: pct,
+            detail: `${pct.toFixed(1)}% used`,
+            reset: formatReset(w.resetsAt),
+          };
+        });
+        return {
+          id: "antigravity",
+          name: "Antigravity",
+          tag: cached?.auth?.label || "Google",
+          status: "active",
+          quotas,
+          source: "t3-cache",
+          ms: Math.round(performance.now() - t0),
+        };
+      }
+    } catch {
+      // fall through to agy CLI
+    }
+  }
+
+  try {
+    const agyPath = existsSync(join(HOME, ".local/bin/agy"))
+      ? join(HOME, ".local/bin/agy")
+      : "agy";
+    const proc = Bun.spawn([agyPath, "usage", "--json"], {
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const out = await new Response(proc.stdout).text();
+    const code = await proc.exited;
+    if (code !== 0 || !out.trim()) {
+      return {
+        id: "antigravity",
+        name: "Antigravity",
+        quotas: [],
+        ms: Math.round(performance.now() - t0),
+        error: "Could not read Antigravity usage",
+      };
+    }
+    const parsed: any = JSON.parse(out);
+    const groups = parsed?.command?.data?.groups ?? [];
+    const quotas: QuotaRow[] = [];
+    for (const g of groups) {
+      for (const b of g.buckets ?? []) {
+        const rem = Number(b.remaining_fraction ?? 1);
+        const pct = Math.max(0, Math.min(100, (1 - rem) * 100));
+        quotas.push({
+          label: shortAgLabel(String(b.id ?? ""), String(b.name ?? "Quota")),
+          usedPct: pct,
+          detail: `${pct.toFixed(1)}% used`,
+          reset: formatReset(b.reset_time),
+        });
+      }
+    }
+    return {
+      id: "antigravity",
+      name: "Antigravity",
+      tag: "Google",
+      status: "active",
+      quotas,
+      source: "agy-cli",
+      ms: Math.round(performance.now() - t0),
+    };
+  } catch (err: any) {
+    return {
+      id: "antigravity",
+      name: "Antigravity",
+      quotas: [],
+      ms: Math.round(performance.now() - t0),
+      error: err?.message ?? String(err),
+    };
+  }
+}
+
+// --- 6. Grok ---
+
+async function fetchGrok(): Promise<ProviderResult> {
+  const t0 = performance.now();
+  try {
+    const cookies = await readFirefoxCookies(["grok.com", ".grok.com"]);
+    const quotas: QuotaRow[] = [];
+    let tag: string | undefined;
+    let source = "firefox";
+
+    if (cookies.size > 0) {
+      const ck = cookieHeader(cookies);
+      const headers = {
+        Cookie: ck,
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": FIREFOX_UA,
+      };
+      const [rlRes, subRes] = await Promise.all([
+        fetch("https://grok.com/rest/rate-limits", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ requestKind: "DEFAULT", modelName: "grok-3" }),
+          signal: AbortSignal.timeout(TIMEOUT_MS),
+        }).catch(() => null),
+        fetch("https://grok.com/rest/subscriptions", {
+          headers,
+          signal: AbortSignal.timeout(TIMEOUT_MS),
+        }).catch(() => null),
+      ]);
+
+      if (rlRes?.ok) {
+        const rl: any = await rlRes.json();
+        const total = Number(rl.totalQueries ?? 0);
+        const rem = Number(rl.remainingQueries ?? total);
+        const used = Math.max(0, total - rem);
+        if (total > 0) {
+          const hrs = Math.round(Number(rl.windowSizeSeconds ?? 7200) / 3600);
+          quotas.push({
+            label: `${hrs}h window`,
+            usedPct: (used / total) * 100,
+            detail: `${used} / ${total} queries`,
+            reset: `rolling ${hrs}h`,
+          });
+        }
+      }
+
+      if (subRes?.ok) {
+        const sub: any = await subRes.json();
+        const first = sub?.subscriptions?.[0];
+        const tier = String(first?.tier ?? "");
+        if (tier.includes("PRO") || first?.google?.productId === "grok.pro") {
+          tag = "SuperGrok";
+        } else if (tier) {
+          tag = tier.replace(/^SUBSCRIPTION_TIER_/, "");
+        }
+      }
+    }
+
+    const cachePath = join(HOME, ".local/t3/caches/grok.json");
+    if (existsSync(cachePath)) {
+      try {
+        const cached: any = JSON.parse(await Bun.file(cachePath).text());
+        for (const w of cached?.usageLimits?.windows ?? []) {
+          const resetTs = w.resetsAt ? Date.parse(w.resetsAt) : NaN;
+          if (Number.isFinite(resetTs) && resetTs > Date.now()) {
+            const pct = Number(w.usedPercent ?? 0);
+            quotas.push({
+              label: w.label || "Weekly",
+              usedPct: pct,
+              detail: `${pct.toFixed(0)}% used`,
+              reset: formatReset(w.resetsAt),
+            });
+            source = quotas.length > 1 ? "firefox+t3" : "t3-cache";
+          }
+        }
+      } catch {
+        // ignore cache read error
+      }
+    }
+
+    if (quotas.length === 0) {
+      return {
+        id: "grok",
+        name: "Grok",
+        tag,
+        quotas: [],
+        ms: Math.round(performance.now() - t0),
+        error: "No active Grok rate-limit data found",
+      };
+    }
+
+    return {
+      id: "grok",
+      name: "Grok",
+      tag,
+      status: "active",
+      quotas,
+      source,
+      ms: Math.round(performance.now() - t0),
+    };
+  } catch (err: any) {
+    return {
+      id: "grok",
+      name: "Grok",
+      quotas: [],
+      ms: Math.round(performance.now() - t0),
+      error: err?.message ?? String(err),
+    };
+  }
+}
+
+// --- 7. OpenCode ---
+
+async function fetchOpenCode(): Promise<ProviderResult> {
+  const t0 = performance.now();
+  const dbPath = join(HOME, ".local/share/opencode/opencode.db");
+  const authPath = join(HOME, ".local/share/opencode/auth.json");
+
+  const goPromise = (async () => {
+    if (!existsSync(authPath)) return null;
+    try {
+      const auth = JSON.parse(await Bun.file(authPath).text());
+      const key = auth?.["opencode-go"]?.key;
+      if (!key) return null;
+      const res = await fetch("https://opencode.ai/zen/go/v1/usage", {
+        headers: {
+          Authorization: `Bearer ${key}`,
+          Accept: "application/json",
+          "User-Agent": "ai-usage/1.0",
+        },
+        signal: AbortSignal.timeout(3000),
+      });
+      return res.ok ? await res.json() : null;
+    } catch {
+      return null;
+    }
+  })();
+
+  const localPromise = (async () => {
+    if (!existsSync(dbPath)) return null;
+    const dir = await mkdtemp(join(tmpdir(), "ai-usage-oc-"));
+    try {
+      const dst = join(dir, "opencode.db");
+      await copyFile(dbPath, dst);
+      await Promise.all(
+        ["-wal", "-shm"].map(async (ext) => {
+          const src = dbPath + ext;
+          if (existsSync(src)) await copyFile(src, dst + ext);
+        }),
+      );
+      const db = new Database(dst, { readonly: true });
+      try {
+        const now = new Date();
+        const monthStartMs = new Date(
+          now.getFullYear(),
+          now.getMonth(),
+          1,
+        ).getTime();
+        const todayStartMs = new Date(
+          now.getFullYear(),
+          now.getMonth(),
+          now.getDate(),
+        ).getTime();
+        const rows = db
+          .query<{ time_created: number; data: string }, [number]>(
+            "SELECT time_created, data FROM message WHERE time_created >= ?",
+          )
+          .all(monthStartMs);
+
+        let monthUsd = 0;
+        let todayUsd = 0;
+        let monthTokens = 0;
+        let turns = 0;
+        const byModel = new Map<string, number>();
+
+        for (const r of rows) {
+          let d: any;
+          try {
+            d = JSON.parse(r.data);
+          } catch {
+            continue;
+          }
+          if (d?.role !== "assistant") continue;
+          const cost = Number(d.cost ?? 0);
+          const tok = d.tokens ?? {};
+          const tot =
+            Number(tok.input ?? 0) +
+            Number(tok.output ?? 0) +
+            Number(tok.reasoning ?? 0) +
+            Number(tok.cache?.read ?? 0) +
+            Number(tok.cache?.write ?? 0);
+          if (Number.isFinite(cost)) {
+            monthUsd += cost;
+            if (r.time_created >= todayStartMs) todayUsd += cost;
+          }
+          if (Number.isFinite(tot)) monthTokens += tot;
+          turns += 1;
+          const mid = String(d.modelID ?? "unknown");
+          byModel.set(mid, (byModel.get(mid) ?? 0) + tot);
+        }
+        return { monthUsd, todayUsd, monthTokens, turns, byModel };
+      } finally {
+        db.close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  })();
+
+  const [goUsage, local] = await Promise.all([goPromise, localPromise]);
+
+  const quotas: QuotaRow[] = [];
+  if (goUsage && typeof goUsage === "object") {
+    const g: any = goUsage;
+    if (g.fiveHour?.usedPercent != null) {
+      quotas.push({
+        label: "5h window",
+        usedPct: Number(g.fiveHour.usedPercent),
+        detail: `${Number(g.fiveHour.usedPercent).toFixed(0)}% used`,
+        reset: formatReset(g.fiveHour.resetsAt),
+      });
+    }
+    if (g.weekly?.usedPercent != null) {
+      quotas.push({
+        label: "Weekly",
+        usedPct: Number(g.weekly.usedPercent),
+        detail: `${Number(g.weekly.usedPercent).toFixed(0)}% used`,
+        reset: formatReset(g.weekly.resetsAt),
+      });
+    }
+  }
+
+  if (!local && quotas.length === 0) {
+    return {
+      id: "opencode",
+      name: "OpenCode",
+      quotas: [],
+      ms: Math.round(performance.now() - t0),
+      error: "No OpenCode database or subscription data found",
+    };
+  }
+
+  const topModels = local
+    ? [...local.byModel.entries()]
+        .filter(([, tok]) => tok > 0)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 2)
+        .map(([m, tok]) => `${m} (${formatTokens(tok)})`)
+    : [];
+
+  const summary =
+    local && quotas.length === 0
+      ? `${formatUsd(local.monthUsd)} this month  ·  ${formatTokens(local.monthTokens)} tokens  ·  ${local.turns} turns`
+      : undefined;
+
+  return {
+    id: "opencode",
+    name: "OpenCode",
+    tag: quotas.length > 0 ? "Go" : "Local",
+    status: "active",
+    quotas,
+    summary,
+    subline: topModels.length ? topModels.join("  ·  ") : undefined,
+    source: quotas.length > 0 ? "opencode-go" : "local-db",
+    ms: Math.round(performance.now() - t0),
+  };
+}
+
+// --- Output rendering ---
+
+function renderPretty(results: ProviderResult[], totalMs: number) {
+  const allQuotas = results.flatMap((r) => r.quotas);
+  const labelW = Math.max(10, ...allQuotas.map((q) => q.label.length));
+  const detailW = Math.max(14, ...allQuotas.map((q) => q.detail.length));
+
+  const dotColor: Record<ProviderId, (s: string) => string> = {
+    claude: magenta,
+    devin: cyan,
+    augment: blue,
+    codex: green,
+    antigravity: blue,
+    grok: white,
+    opencode: magenta,
+  };
+
+  const bodyLines: string[] = [];
+
+  for (let i = 0; i < results.length; i++) {
+    const r = results[i];
+    const dot =
+      r.error || r.status === "depleted" ? red("●") : dotColor[r.id]("●");
+    const statusBadge =
+      r.status === "depleted"
+        ? `  ${red("depleted")}`
+        : r.id === "augment" && r.status === "active"
+          ? `  ${green("active")}`
+          : "";
+    const tagStr = r.tag ? `  ${dim(r.tag)}` : "";
+    bodyLines.push(`${dot} ${bold(r.name)}${tagStr}${statusBadge}`);
+
+    if (r.error) {
+      bodyLines.push(`  ${red("×")} ${dim(r.error)}`);
+    } else {
+      for (const q of r.quotas) {
+        const lbl = q.label.padEnd(labelW);
+        const bar = renderBar(q.usedPct, 20);
+        const pct = pctColor(q.usedPct)(`${q.usedPct.toFixed(1)}%`.padStart(6));
+        const detail = q.reset ? q.detail.padEnd(detailW) : q.detail;
+        const reset = q.reset ? `  ${dim(q.reset)}` : "";
+        bodyLines.push(`  ${dim(lbl)}  ${bar}  ${pct}  ${detail}${reset}`);
+      }
+      if (r.summary) {
+        bodyLines.push(`  ${r.summary}`);
+      }
+      if (r.subline) {
+        bodyLines.push(`  ${dim(r.subline)}`);
+      }
+    }
+
+    if (i < results.length - 1) bodyLines.push("");
+  }
+
+  const maxLineW = Math.max(
+    64,
+    ...bodyLines.map((ln) => stripAnsi(ln).length),
+  );
+  const rule = gray("─".repeat(maxLineW));
+  const titleText = "AI Usage";
+  const timingText = `${totalMs}ms`;
+  const pad = Math.max(2, maxLineW - titleText.length - timingText.length);
+
+  console.log();
+  console.log(`  ${bold(titleText)}${" ".repeat(pad)}${dim(timingText)}`);
+  console.log(`  ${rule}`);
+  for (const ln of bodyLines) {
+    console.log(ln ? `  ${ln}` : "");
+  }
+  console.log(`  ${rule}`);
+  console.log();
+}
+
+// --- Main ---
+
+const tStart = performance.now();
+const only = getOnlyFilter();
+
+const registry: Array<[ProviderId, () => Promise<ProviderResult>]> = [
+  ["claude", fetchClaude],
+  ["devin", fetchDevin],
+  ["augment", fetchAugment],
+  ["codex", fetchCodex],
+  ["antigravity", fetchAntigravity],
+  ["grok", fetchGrok],
+  ["opencode", fetchOpenCode],
+];
+
+const tasks = registry
+  .filter(([id]) => !only || only.has(id))
+  .map(([, fn]) => fn());
+
+const results = await Promise.all(tasks);
+const totalMs = Math.round(performance.now() - tStart);
+
+if (wantJson) {
+  console.log(JSON.stringify({ elapsedMs: totalMs, providers: results }, null, 2));
+} else {
+  renderPretty(results, totalMs);
+}
+
+if (results.every((r) => r.error)) process.exit(1);
