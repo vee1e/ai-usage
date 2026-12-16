@@ -3,58 +3,37 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 BIN_DIR="$HOME/.local/bin"
-PLIST="$HOME/Library/LaunchAgents/com.vee1e.ai-usage-bar.plist"
 LABEL="com.vee1e.ai-usage-bar"
+PLIST="$HOME/Library/LaunchAgents/${LABEL}.plist"
 
 mkdir -p "$BIN_DIR" "$HOME/Library/LaunchAgents"
 
-install -m 755 "$ROOT/bin/ai-usage" "$BIN_DIR/ai-usage"
-echo "Installed CLI -> $BIN_DIR/ai-usage"
+swiftc -O -parse-as-library -lsqlite3 "$ROOT/src/Core.swift" "$ROOT/src/CLI.swift" -o "$BIN_DIR/ai-usage"
+strip -x "$BIN_DIR/ai-usage" 2>/dev/null || true
+echo "Compiled CLI -> $BIN_DIR/ai-usage"
 
-if [[ "${1:-}" == "--cli-only" ]]; then
-  exit 0
-fi
+[[ "${1:-}" == "--cli-only" || "$(uname -s)" != "Darwin" ]] && exit 0
 
-if [[ "$(uname -s)" != "Darwin" ]]; then
-  echo "Skipping macOS menu bar helper (non-macOS host)."
-  exit 0
-fi
-
-swiftc -O -parse-as-library \
-  "$ROOT/menubar/main.swift" \
-  "$ROOT/menubar/Icons.swift" \
-  -o "$BIN_DIR/ai-usage-bar"
-echo "Compiled menu bar helper -> $BIN_DIR/ai-usage-bar"
+swiftc -O -parse-as-library -lsqlite3 "$ROOT/src/Core.swift" "$ROOT/src/MenuBar.swift" -o "$BIN_DIR/ai-usage-bar"
+strip -x "$BIN_DIR/ai-usage-bar" 2>/dev/null || true
+echo "Compiled menu bar -> $BIN_DIR/ai-usage-bar"
 
 ENV_BLOCK=""
 if [[ -n "${AUGMENT_MONTHLY_LIMIT_USD:-}" ]]; then
-  ENV_BLOCK="    <key>EnvironmentVariables</key>
-    <dict>
-        <key>AUGMENT_MONTHLY_LIMIT_USD</key>
-        <string>${AUGMENT_MONTHLY_LIMIT_USD}</string>
-    </dict>"
+  ENV_BLOCK="    <key>EnvironmentVariables</key><dict><key>AUGMENT_MONTHLY_LIMIT_USD</key><string>${AUGMENT_MONTHLY_LIMIT_USD}</string></dict>"
 fi
 
 cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>${LABEL}</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>${BIN_DIR}/ai-usage-bar</string>
-    </array>
+<plist version="1.0"><dict>
+    <key>Label</key><string>${LABEL}</string>
+    <key>ProgramArguments</key><array><string>${BIN_DIR}/ai-usage-bar</string></array>
 ${ENV_BLOCK}
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <false/>
-    <key>StandardErrorPath</key>
-    <string>/tmp/ai-usage-bar.err.log</string>
-</dict>
-</plist>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><false/>
+    <key>StandardErrorPath</key><string>/tmp/ai-usage-bar.err.log</string>
+</dict></plist>
 EOF
 
 launchctl bootout "gui/$(id -u)/${LABEL}" 2>/dev/null || true

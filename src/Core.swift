@@ -1,0 +1,647 @@
+import Foundation
+import SQLite3
+
+typealias JObj = [String: Any]
+
+struct QuotaRow: Codable, Identifiable {
+    let label: String
+    let usedPct: Double
+    let detail: String
+    let reset: String?
+    var id: String { "\(label)-\(detail)" }
+}
+
+struct ProviderResult: Codable, Identifiable {
+    let id: String
+    let name: String
+    var tag: String? = nil
+    var status: String? = nil
+    var quotas: [QuotaRow] = []
+    var summary: String? = nil
+    var subline: String? = nil
+    var source: String? = nil
+    var ms: Int = 0
+    var error: String? = nil
+}
+
+struct UsagePayload: Codable {
+    let elapsedMs: Int
+    let providers: [ProviderResult]
+}
+
+// MARK: - Split Fast Snapshot & Metadata Cache
+
+struct SnapshotCache: Codable { let ts: Double; let augLimit: Double?; let providers: [ProviderResult] }
+struct AugEntry: Codable { let tx: String?; let ts: Double; let cost: Double; let tok: Double; let model: String }
+struct AugFileCache: Codable { let sig: String; let entries: [AugEntry] }
+struct CookieRow: Codable { let host: String; let name: String; let value: String }
+struct FFCache: Codable { let sig: String; let rows: [CookieRow] }
+struct TokenCache: Codable { let hash: String; let token: String; let exp: Double; let plan: String? }
+struct TagCache: Codable { let hash: String; let tag: String; let ts: Double }
+struct OpenCodeAgg: Codable {
+    let sig: String; let dayKey: String; let turns: Int
+    let monthUsd: Double; let todayUsd: Double; let monthTokens: Double; let topModels: [String]
+}
+
+struct MetaCache: Codable {
+    var ff: FFCache?
+    var codex: TokenCache?
+    var claudeOrgs: [String: String] = [:]
+    var claudeKcSkip: Double?
+    var grokTag: TagCache?
+    var augFiles: [String: AugFileCache] = [:]
+    var opencode: OpenCodeAgg?
+    var neg: [String: Double] = [:]
+}
+
+let HOME = FileManager.default.homeDirectoryForCurrentUser.path
+let FIREFOX_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:146.0) Gecko/20100101 Firefox/146.0"
+let ALL_IDS = ["claude", "devin", "augment", "codex", "antigravity", "grok", "opencode"]
+
+let CACHE_DIR: URL = {
+    let base = ProcessInfo.processInfo.environment["XDG_CACHE_HOME"].map { URL(fileURLWithPath: $0) }
+        ?? URL(fileURLWithPath: HOME).appendingPathComponent(".cache")
+    let d = base.appendingPathComponent("ai-usage", isDirectory: true)
+    try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    return d
+}()
+
+let AUGMENT_LIMIT: Double? = {
+    if let s = ProcessInfo.processInfo.environment["AUGMENT_MONTHLY_LIMIT_USD"], let v = Double(s), v > 0 { return v }
+    if let j = readJSONFile("\(HOME)/.config/ai-usage/config.json"), let v = num(j["augmentMonthlyLimitUsd"]), v > 0 { return v }
+    return nil
+}()
+
+func atomicWrite(_ url: URL, _ data: Data) {
+    let tmp = url.appendingPathExtension("tmp.\(getpid())")
+    try? data.write(to: tmp, options: .atomic)
+    chmod(tmp.path, 0o600)
+    _ = rename(tmp.path, url.path)
+}
+
+func readSnapshot() -> SnapshotCache? {
+    guard let d = try? Data(contentsOf: CACHE_DIR.appendingPathComponent("snapshot.json")) else { return nil }
+    return try? JSONDecoder().decode(SnapshotCache.self, from: d)
+}
+
+func writeSnapshot(_ snap: SnapshotCache) {
+    if let d = try? JSONEncoder().encode(snap) { atomicWrite(CACHE_DIR.appendingPathComponent("snapshot.json"), d) }
+}
+
+final class MetaBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private let url = CACHE_DIR.appendingPathComponent("meta.json")
+    private var data: MetaCache
+    private var dirty = false
+
+    init() {
+        if let raw = try? Data(contentsOf: url), let m = try? JSONDecoder().decode(MetaCache.self, from: raw) {
+            data = m
+        } else { data = MetaCache() }
+    }
+    func read<T>(_ f: (MetaCache) -> T) -> T { lock.withLock { f(data) } }
+    func write(_ f: (inout MetaCache) -> Void) { lock.withLock { f(&data); dirty = true } }
+    func save() {
+        let out: Data? = lock.withLock { guard dirty else { return nil }; dirty = false; return try? JSONEncoder().encode(data) }
+        if let out { atomicWrite(url, out) }
+    }
+}
+
+// MARK: - Helpers (JSON, HTTP, SQLite, Formatting)
+
+let sharedSession: URLSession = {
+    let c = URLSessionConfiguration.default
+    c.urlCache = nil; c.httpShouldSetCookies = false; c.httpCookieAcceptPolicy = .never
+    c.requestCachePolicy = .reloadIgnoringLocalCacheData
+    c.timeoutIntervalForRequest = 6; c.timeoutIntervalForResource = 8
+    return URLSession(configuration: c)
+}()
+
+func nowMs() -> Double { Date().timeIntervalSince1970 * 1000 }
+func elapsed(_ t0: Double) -> Int { max(0, Int((nowMs() - t0).rounded())) }
+func obj(_ a: Any?, _ k: String) -> JObj? { (a as? JObj)?[k] as? JObj }
+func str(_ a: Any?, _ k: String) -> String? { (a as? JObj)?[k] as? String }
+func num(_ v: Any?) -> Double? {
+    if let d = v as? Double { return d.isFinite ? d : nil }
+    if let i = v as? Int { return Double(i) }
+    if let n = v as? NSNumber { return n.doubleValue.isFinite ? n.doubleValue : nil }
+    if let s = v as? String, let d = Double(s), d.isFinite { return d }
+    return nil
+}
+func fnv(_ s: String) -> String {
+    var h: UInt64 = 14695981039346656037
+    for b in s.utf8 { h ^= UInt64(b); h &*= 1099511628211 }
+    return String(h, radix: 16)
+}
+func fmtUsd(_ n: Double) -> String { String(format: "$%.2f", n) }
+func fmtTokens(_ n: Double) -> String {
+    n >= 1e9 ? String(format: "%.1fB", n / 1e9) :
+    n >= 1e6 ? String(format: "%.1fM", n / 1e6) :
+    n >= 1e3 ? String(format: "%.1fK", n / 1e3) : "\(Int(n.rounded()))"
+}
+func readJSONFile(_ path: String) -> JObj? {
+    guard let d = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+    return try? JSONSerialization.jsonObject(with: d) as? JObj
+}
+func parseISO(_ s: String) -> Date? {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let d = f.date(from: s) { return d }
+    f.formatOptions = [.withInternetDateTime]
+    return f.date(from: s)
+}
+func fmtReset(_ v: Any?) -> String? {
+    let ts: Double
+    if let n = num(v) { ts = n > 1e12 ? n / 1000 : n }
+    else if let s = v as? String, let d = parseISO(s) { ts = d.timeIntervalSince1970 }
+    else { return nil }
+    let diff = ts - Date().timeIntervalSince1970
+    if diff <= 0 { return "resets soon" }
+    let m = Int(diff / 60), h = m / 60, d = h / 24
+    if d >= 2 {
+        let df = DateFormatter(); df.locale = Locale(identifier: "en_US_POSIX"); df.dateFormat = "MMM d"
+        return "resets \(df.string(from: Date(timeIntervalSince1970: ts))) (\(d)d)"
+    }
+    return h >= 1 ? (m % 60 > 0 ? "resets in \(h)h \(m % 60)m" : "resets in \(h)h") : "resets in \(max(1, m))m"
+}
+func fileSig(_ path: String, wal: Bool = false) -> String? {
+    let fm = FileManager.default
+    guard let a = try? fm.attributesOfItem(atPath: path), let mt = a[.modificationDate] as? Date, let sz = a[.size] as? NSNumber else { return nil }
+    var sig = "\(path):\(Int(mt.timeIntervalSince1970 * 1000)):\(sz)"
+    if wal, let wa = try? fm.attributesOfItem(atPath: path + "-wal"), let wmt = wa[.modificationDate] as? Date, let wsz = wa[.size] as? NSNumber {
+        sig += "|\(Int(wmt.timeIntervalSince1970 * 1000)):\(wsz)"
+    }
+    return sig
+}
+func httpJSON(_ urlStr: String, method: String = "GET", headers: [String: String] = [:], body: String? = nil, timeout: Double = 6) async -> (Int, Any?) {
+    guard let url = URL(string: urlStr) else { return (0, nil) }
+    var req = URLRequest(url: url, timeoutInterval: timeout)
+    req.httpMethod = method
+    headers.forEach { req.setValue($0.value, forHTTPHeaderField: $0.key) }
+    if let body { req.httpBody = Data(body.utf8) }
+    do {
+        let (d, r) = try await sharedSession.data(for: req)
+        let code = (r as? HTTPURLResponse)?.statusCode ?? 0
+        return (code, (200..<300).contains(code) ? (try? JSONSerialization.jsonObject(with: d)) : nil)
+    } catch { return (0, nil) }
+}
+func runCmd(_ path: String, _ args: [String]) -> String? {
+    let p = Process(); p.executableURL = URL(fileURLWithPath: path); p.arguments = args
+    let out = Pipe(); p.standardOutput = out; p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return nil }
+    let d = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+    return p.terminationStatus == 0 ? String(data: d, encoding: .utf8) : nil
+}
+func sqliteQuery(_ path: String, _ sql: String, copyIfLocked: Bool = false, bind: ((OpaquePointer) -> Void)? = nil, row: (OpaquePointer) -> Void) -> Bool {
+    func exec(_ p: String) -> Bool {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(p, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else { if let db { sqlite3_close(db) }; return false }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 150)
+        var s: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &s, nil) == SQLITE_OK, let s else { return false }
+        defer { sqlite3_finalize(s) }
+        bind?(s)
+        while true {
+            let rc = sqlite3_step(s)
+            if rc == SQLITE_ROW { row(s) } else { return rc == SQLITE_DONE }
+        }
+    }
+    if exec(path) { return true }
+    guard copyIfLocked else { return false }
+    let fm = FileManager.default, dir = fm.temporaryDirectory.appendingPathComponent("aiu-\(UUID().uuidString)")
+    guard (try? fm.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else { return false }
+    defer { try? fm.removeItem(at: dir) }
+    let dst = dir.appendingPathComponent("db.sqlite").path
+    guard (try? fm.copyItem(atPath: path, toPath: dst)) != nil else { return false }
+    for ext in ["-wal", "-shm"] where fm.fileExists(atPath: path + ext) { try? fm.copyItem(atPath: path + ext, toPath: dst + ext) }
+    return exec(dst)
+}
+func colStr(_ s: OpaquePointer, _ i: Int32) -> String { sqlite3_column_text(s, i).map { String(cString: $0) } ?? "" }
+func cookieHdr(_ m: [String: String]) -> String { m.keys.sorted().map { "\($0)=\(m[$0]!)" }.joined(separator: "; ") }
+func errRes(_ id: String, _ name: String, _ t0: Double, _ msg: String, tag: String? = nil) -> ProviderResult {
+    ProviderResult(id: id, name: name, tag: tag, ms: elapsed(t0), error: msg)
+}
+func pctRow(_ lbl: String, _ pct: Double, _ reset: Any? = nil, dec: Int = 0) -> QuotaRow {
+    QuotaRow(label: lbl, usedPct: pct, detail: String(format: "%.\(dec)f%% used", pct), reset: fmtReset(reset))
+}
+
+// MARK: - Firefox Cookie Loader (Single Cached Read Per Run)
+
+actor FirefoxCookies {
+    private var rows: [CookieRow]?
+    func get(_ hosts: Set<String>, meta: MetaBox) -> [String: String] {
+        let all = rows ?? load(meta); rows = all
+        var m: [String: String] = [:]
+        for r in all where hosts.contains(r.host) { m[r.name] = r.value }
+        return m
+    }
+    private func load(_ meta: MetaBox) -> [CookieRow] {
+        let dir = "\(HOME)/Library/Application Support/Firefox/Profiles"
+        guard let list = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return [] }
+        let cands = list.compactMap { n -> (String, Date)? in
+            let p = "\(dir)/\(n)/cookies.sqlite"
+            return ((try? FileManager.default.attributesOfItem(atPath: p))?[.modificationDate] as? Date).map { (p, $0) }
+        }.sorted { $0.1 > $1.1 }
+        let sql = "SELECT host,name,value FROM moz_cookies WHERE host IN ('claude.ai','.claude.ai','app.augmentcode.com','.augmentcode.com','chatgpt.com','.chatgpt.com','grok.com','.grok.com')"
+        for (p, _) in cands {
+            if let sig = fileSig(p, wal: true), let hit = meta.read({ $0.ff }), hit.sig == sig { return hit.rows }
+            var out: [CookieRow] = []
+            if sqliteQuery(p, sql, copyIfLocked: true, row: { s in out.append(CookieRow(host: colStr(s, 0), name: colStr(s, 1), value: colStr(s, 2))) }), !out.isEmpty {
+                if let sig = fileSig(p, wal: true) { meta.write { $0.ff = FFCache(sig: sig, rows: out) } }
+                return out
+            }
+        }
+        return []
+    }
+}
+
+// MARK: - 1. Claude
+
+func parseClaude(_ d: JObj, tag: String?, src: String, t0: Double) -> ProviderResult {
+    var q: [QuotaRow] = []
+    for (lbl, k) in [("5h window", "five_hour"), ("7d window", "seven_day"), ("7d opus", "seven_day_opus"), ("7d sonnet", "seven_day_sonnet")] {
+        if let o = obj(d, k), let pct = num(o["utilization"]) { q.append(pctRow(lbl, pct, o["resets_at"])) }
+    }
+    if let ex = obj(d, "extra_usage"), ex["is_enabled"] as? Bool == true, let lim = num(ex["monthly_limit"]) {
+        let div = pow(10.0, num(ex["decimal_places"]) ?? 2), u = (num(ex["used_credits"]) ?? 0) / div, l = lim / div
+        q.append(QuotaRow(label: "Monthly", usedPct: num(ex["utilization"]) ?? (l > 0 ? u / l * 100 : 0), detail: "\(fmtUsd(u)) / \(fmtUsd(l))", reset: "monthly cycle"))
+    } else if let sp = obj(d, "spend"), sp["enabled"] as? Bool == true, let lo = obj(sp, "limit"), let lm = num(lo["amount_minor"]) {
+        let div = pow(10.0, num(lo["exponent"]) ?? 2), u = (num(obj(sp, "used")?["amount_minor"]) ?? 0) / div, l = lm / div
+        q.append(QuotaRow(label: "Monthly", usedPct: num(sp["percent"]) ?? (l > 0 ? u / l * 100 : 0), detail: "\(fmtUsd(u)) / \(fmtUsd(l))", reset: "monthly cycle"))
+    }
+    return ProviderResult(id: "claude", name: "Claude", tag: tag, status: "active", quotas: q,
+                          summary: q.isEmpty ? "No active quota windows reported" : nil, source: src, ms: elapsed(t0))
+}
+
+func fetchClaude(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
+    let t0 = nowMs()
+    let skipKc = meta.read { $0.claudeKcSkip ?? 0 } > Date().timeIntervalSince1970
+    async let oauthTask: (String, String?)? = {
+        guard !skipKc else { return nil }
+        guard let raw = runCmd("/usr/bin/security", ["find-generic-password", "-s", "Claude Code-credentials", "-w"]),
+              let d = raw.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+              let j = try? JSONSerialization.jsonObject(with: d) as? JObj else {
+            meta.write { $0.claudeKcSkip = Date().timeIntervalSince1970 + 300 }; return nil
+        }
+        let o = obj(j, "claudeAiOauth") ?? j
+        guard let tok = str(o, "accessToken"), (num(o["expiresAt"]) ?? .infinity) > nowMs() + 30_000 else {
+            meta.write { $0.claudeKcSkip = Date().timeIntervalSince1970 + 300 }; return nil
+        }
+        return (tok, str(o, "subscriptionType")?.capitalized)
+    }()
+    async let ckTask = ff.get(["claude.ai", ".claude.ai"], meta: meta)
+
+    if let (tok, sub) = await oauthTask {
+        let (_, res) = await httpJSON("https://api.anthropic.com/api/oauth/usage", headers: [
+            "Authorization": "Bearer \(tok)", "anthropic-beta": "oauth-2025-04-20", "User-Agent": "claude-code/2.1"
+        ])
+        if let d = res as? JObj { return parseClaude(d, tag: sub, src: "oauth", t0: t0) }
+    }
+    let ck = await ckTask
+    guard ck["sessionKey"] != nil else { return errRes("claude", "Claude", t0, "No valid OAuth token or Firefox claude.ai session found") }
+    let hdrs = ["Cookie": cookieHdr(ck), "Accept": "application/json", "User-Agent": FIREFOX_UA]
+    var orgId = ck["lastActiveOrg"]
+    var tag = orgId.flatMap { oid in meta.read { $0.claudeOrgs[oid] } }
+    let needOrgs = orgId == nil || tag == nil
+    async let orgsTask: [JObj]? = needOrgs ? await httpJSON("https://claude.ai/api/organizations", headers: hdrs).1 as? [JObj] : nil
+    if orgId == nil {
+        orgId = (await orgsTask)?.first?["uuid"] as? String
+        guard orgId != nil else { return errRes("claude", "Claude", t0, "Could not resolve Claude organization ID") }
+    }
+    let (code, uObj) = await httpJSON("https://claude.ai/api/organizations/\(orgId!)/usage", headers: hdrs)
+    if let orgs = await orgsTask, let org = orgs.first(where: { str($0, "uuid") == orgId }) ?? orgs.first {
+        let tier = (str(org, "rate_limit_tier") ?? "").contains("enterprise") ? "Enterprise" : str(org, "billing_type")
+        let built = [str(org, "name"), tier].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        if !built.isEmpty { tag = built; meta.write { $0.claudeOrgs[orgId!] = built } }
+    }
+    guard let d = uObj as? JObj else { return errRes("claude", "Claude", t0, "HTTP \(code) from claude.ai (sign in again in Firefox)") }
+    return parseClaude(d, tag: tag, src: "firefox", t0: t0)
+}
+
+// MARK: - 2. Devin
+
+func fetchDevin() async -> ProviderResult {
+    let t0 = nowMs()
+    guard let text = try? String(contentsOfFile: "\(HOME)/.local/share/devin/credentials.toml", encoding: .utf8) else {
+        return errRes("devin", "Devin", t0, "Missing ~/.local/share/devin/credentials.toml")
+    }
+    var kv: [String: String] = [:]
+    for raw in text.split(separator: "\n") {
+        let l = raw.trimmingCharacters(in: .whitespaces)
+        if l.isEmpty || l.hasPrefix("#") || l.hasPrefix("[") { continue }
+        guard let eq = l.firstIndex(of: "=") else { continue }
+        let k = l[..<eq].trimmingCharacters(in: .whitespaces)
+        let v = l[l.index(after: eq)...].trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        kv[k] = v
+    }
+    guard let key = kv["windsurf_api_key"], !key.isEmpty else { return errRes("devin", "Devin", t0, "No windsurf_api_key in credentials.toml") }
+    let srv = (kv["api_server_url"] ?? "https://server.codeium.com").replacingOccurrences(of: "/$", with: "", options: .regularExpression)
+    let body = "{\"metadata\":{\"apiKey\":\"\(key)\",\"ideName\":\"devin\",\"ideVersion\":\"3000.17.20\",\"extensionName\":\"devin\",\"extensionVersion\":\"3000.17.20\"}}"
+    let (code, res) = await httpJSON("\(srv)/exa.seat_management_pb.SeatManagementService/GetUserStatus",
+                                     method: "POST", headers: ["Content-Type": "application/json", "Connect-Protocol-Version": "1"], body: body)
+    guard let d = res as? JObj else { return errRes("devin", "Devin", t0, "HTTP \(code) from Devin status API") }
+    let ps = obj(obj(d, "userStatus"), "planStatus") ?? [:], pi = obj(ps, "planInfo") ?? [:], di = obj(pi, "devinInfo") ?? [:]
+    let tag = [str(di, "accountDisplayName"), pi["isEnterprise"] as? Bool == true ? "Enterprise" : str(pi, "planName")].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    var q: [QuotaRow] = []
+    let lim = num(ps["acuLimit"]) ?? num(ps["primaryAcuLimit"]) ?? 0, used = num(ps["acuConsumed"]) ?? 0
+    if lim > 0 { q.append(QuotaRow(label: "Cycle ACUs", usedPct: used / lim * 100, detail: "\(String(format: "%.2f", used)) / \(Int(lim)) ACUs", reset: fmtReset(ps["planEnd"]))) }
+    for (lbl, rk, tk) in [("Daily", "dailyQuotaRemainingPercent", "dailyQuotaResetAtUnix"), ("Weekly", "weeklyQuotaRemainingPercent", "weeklyQuotaResetAtUnix")] {
+        if let rem = num(ps[rk]) { q.append(pctRow(lbl, max(0, 100 - rem), ps[tk])) }
+    }
+    return ProviderResult(id: "devin", name: "Devin", tag: tag.isEmpty ? nil : tag, status: "active", quotas: q,
+                          summary: q.isEmpty ? "No active quota data" : nil, source: "devin-rpc", ms: elapsed(t0))
+}
+
+// MARK: - 3. Augment Code
+
+func scanAugment(_ meta: MetaBox) -> (monthUsd: Double, todayUsd: Double, tokens: Double, turns: Int, byModel: [String: Double]) {
+    let fm = FileManager.default, cal = Calendar.current, now = Date()
+    let monthStart = cal.date(from: cal.dateComponents([.year, .month], from: now))!.timeIntervalSince1970 * 1000
+    let todayStart = cal.startOfDay(for: now).timeIntervalSince1970 * 1000
+    let cached = meta.read { $0.augFiles }
+    var all: [AugEntry] = [], updated: [String: AugFileCache] = [:]
+
+    for root in ["\(HOME)/.local/share/augment/sessions-v2", "\(HOME)/.augment/sessions-v2"] where fm.fileExists(atPath: root) {
+        for d in (try? fm.contentsOfDirectory(atPath: root)) ?? [] {
+            let dp = "\(root)/\(d)"
+            for f in (try? fm.contentsOfDirectory(atPath: dp)) ?? [] where f.hasSuffix(".jsonl") {
+                let fp = "\(dp)/\(f)"
+                guard let a = try? fm.attributesOfItem(atPath: fp), let mt = a[.modificationDate] as? Date,
+                      mt.timeIntervalSince1970 * 1000 >= monthStart, let sz = a[.size] as? NSNumber else { continue }
+                let sig = "\(Int(mt.timeIntervalSince1970 * 1000)):\(sz)"
+                if let hit = cached[fp], hit.sig == sig { all.append(contentsOf: hit.entries); continue }
+                guard let raw = try? String(contentsOfFile: fp, encoding: .utf8) else { continue }
+                var entries: [AugEntry] = []
+                for ln in raw.split(separator: "\n") where ln.contains("\"usage\"") || ln.contains("\"billingMetadata\"") {
+                    guard let data = ln.data(using: .utf8), let o = try? JSONSerialization.jsonObject(with: data) as? JObj,
+                          let msg = obj(o, "message"), msg["usage"] != nil, let td = str(o, "timestamp").flatMap(parseISO) else { continue }
+                    let bm = obj(msg, "billingMetadata") ?? obj(o, "billingMetadata"), u = obj(msg, "usage")
+                    let cost = num(bm?["cost_usd"]) ?? num(obj(u, "cost")?["total"]) ?? 0
+                    let mdl = (str(msg, "model") ?? str(bm, "effective_model_name") ?? "unknown")
+                        .replacingOccurrences(of: "-1m-v\\d+.*$|-v\\d+-.*$|-agent$", with: "", options: .regularExpression)
+                    entries.append(AugEntry(tx: str(bm, "transaction_id"), ts: td.timeIntervalSince1970 * 1000, cost: cost, tok: num(u?["totalTokens"]) ?? 0, model: mdl))
+                }
+                updated[fp] = AugFileCache(sig: sig, entries: entries); all.append(contentsOf: entries)
+            }
+        }
+    }
+    if !updated.isEmpty { meta.write { for (k, v) in updated { $0.augFiles[k] = v } } }
+    var seen = Set<String>(), mUsd = 0.0, tUsd = 0.0, tok = 0.0, turns = 0, byM: [String: Double] = [:]
+    for e in all where e.ts >= monthStart {
+        if let tx = e.tx, !seen.insert(tx).inserted { continue }
+        mUsd += e.cost; if e.ts >= todayStart { tUsd += e.cost }
+        tok += e.tok; turns += 1; byM[e.model, default: 0] += e.cost
+    }
+    return (mUsd, tUsd, tok, turns, byM)
+}
+
+func fetchAugment(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
+    let t0 = nowMs()
+    let sess = ["\(HOME)/.local/share/augment/session.json", "\(HOME)/.augment/session.json"].compactMap(readJSONFile).first
+    let tenant = str(sess, "tenantURL")?.replacingOccurrences(of: "/$", with: "", options: .regularExpression), token = str(sess, "accessToken")
+
+    async let subTask: JObj? = {
+        guard let tenant, let token else { return nil }
+        return await httpJSON("\(tenant)/subscription-info", method: "POST",
+                              headers: ["Authorization": "Bearer \(token)", "Content-Type": "application/json"], body: "{}").1 as? JObj
+    }()
+    async let webTask: JObj? = {
+        if AUGMENT_LIMIT != nil { return nil }
+        let ck = await ff.get(["app.augmentcode.com", ".augmentcode.com"], meta: meta)
+        guard !ck.isEmpty else { return nil }
+        let hdr = cookieHdr(ck), nk = "aug-web:\(fnv(hdr))"
+        if let ts = meta.read({ $0.neg[nk] }), Date().timeIntervalSince1970 - ts < 3600 { return nil }
+        let (code, res) = await httpJSON("https://app.augmentcode.com/api/credits", headers: ["Cookie": hdr, "Accept": "application/json", "User-Agent": FIREFOX_UA], timeout: 3)
+        if [401, 403, 404].contains(code) { meta.write { $0.neg[nk] = Date().timeIntervalSince1970 } }
+        return res as? JObj
+    }()
+    let local = scanAugment(meta)
+    let (sub, web) = await (subTask, webTask)
+
+    var q: [QuotaRow] = []
+    if let w = web, let used = num(w["creditsUsed"]) ?? num(w["used"]) {
+        let rem = num(w["creditsRemaining"]) ?? num(w["remaining"])
+        if let tot = num(w["totalCredits"]) ?? num(w["includedCredits"]) ?? rem.map({ used + $0 }), tot > 0 {
+            let nf = NumberFormatter(); nf.numberStyle = .decimal
+            q.append(QuotaRow(label: "Credits", usedPct: used / tot * 100,
+                              detail: "\(nf.string(from: NSNumber(value: used)) ?? "\(Int(used))") / \(nf.string(from: NSNumber(value: tot)) ?? "\(Int(tot))") credits",
+                              reset: fmtReset(w["resetAt"])))
+        }
+    }
+    if q.isEmpty, let lim = AUGMENT_LIMIT {
+        q.append(QuotaRow(label: "Monthly", usedPct: local.monthUsd / lim * 100, detail: "\(fmtUsd(local.monthUsd)) / \(fmtUsd(lim))", reset: "monthly cycle"))
+    }
+    let active = obj(obj(sub, "subscription"), "ActiveSubscription")
+    let top = local.byModel.sorted { $0.value > $1.value }.prefix(3).map { "\($0.key) \(fmtUsd($0.value))" }
+    let subParts = q.isEmpty ? top : (["\(fmtUsd(local.todayUsd)) today", "\(fmtTokens(local.tokens)) tokens"] + top)
+    return ProviderResult(id: "augment", name: "Augment", tag: active != nil ? (q.isEmpty ? "Metered" : "Plan") : nil,
+                          status: active.map { ($0["usage_balance_depleted"] as? Bool == true) ? "depleted" : "active" },
+                          quotas: q, summary: q.isEmpty && local.turns > 0 ? "\(fmtUsd(local.monthUsd)) this month  ·  \(fmtUsd(local.todayUsd)) today  ·  \(fmtTokens(local.tokens)) tokens" : nil,
+                          subline: subParts.isEmpty ? nil : subParts.joined(separator: "  ·  "),
+                          source: web != nil ? "web+local" : active != nil ? "api+local" : "local", ms: elapsed(t0),
+                          error: active == nil && web == nil && local.turns == 0 ? "No Augment session or local logs found" : nil)
+}
+
+// MARK: - 4. Codex / ChatGPT
+
+func jwtExp(_ tok: String) -> Double? {
+    let parts = tok.split(separator: "."); guard parts.count >= 2 else { return nil }
+    var b64 = parts[1].replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+    while b64.count % 4 != 0 { b64.append("=") }
+    return Data(base64Encoded: b64).flatMap { try? JSONSerialization.jsonObject(with: $0) as? JObj }.flatMap { num($0["exp"]) }
+}
+
+func fetchCodex(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
+    let t0 = nowMs()
+    let ckMap = await ff.get(["chatgpt.com", ".chatgpt.com"], meta: meta)
+    guard !ckMap.isEmpty else { return errRes("codex", "Codex", t0, "No Firefox chatgpt.com session found") }
+    let ck = cookieHdr(ckMap), h = fnv(ck)
+
+    func getSession() async -> (Int, String?, String?) {
+        let (code, res) = await httpJSON("https://chatgpt.com/api/auth/session", headers: ["Cookie": ck, "Accept": "application/json", "User-Agent": FIREFOX_UA])
+        let tok = str(res, "accessToken"), plan = str(obj(res, "account"), "planType")
+        if let tok { meta.write { $0.codex = TokenCache(hash: h, token: tok, exp: jwtExp(tok) ?? (Date().timeIntervalSince1970 + 1800), plan: plan) } }
+        return (code, tok, plan)
+    }
+    var tok: String?, planFb: String?, cached = false
+    if let c = meta.read({ $0.codex }), c.hash == h, c.exp > Date().timeIntervalSince1970 + 60 { tok = c.token; planFb = c.plan; cached = true }
+    else {
+        let (c, t, p) = await getSession()
+        guard let t else { return errRes("codex", "Codex", t0, c == 200 ? "Signed out of chatgpt.com in Firefox" : "HTTP \(c) from chatgpt.com") }
+        tok = t; planFb = p
+    }
+    func getUsage(_ t: String) async -> (Int, Any?) {
+        await httpJSON("https://chatgpt.com/backend-api/wham/usage", headers: ["Authorization": "Bearer \(t)", "Cookie": ck, "Accept": "application/json", "User-Agent": FIREFOX_UA])
+    }
+    var (code, uObj) = await getUsage(tok!)
+    if cached && (code == 401 || code == 403) {
+        let (sc, t, p) = await getSession()
+        guard let t else { return errRes("codex", "Codex", t0, sc == 200 ? "Signed out of chatgpt.com in Firefox" : "HTTP \(sc) from chatgpt.com") }
+        planFb = p; (code, uObj) = await getUsage(t)
+    }
+    guard let u = uObj as? JObj else { return errRes("codex", "Codex", t0, "HTTP \(code) from ChatGPT usage API") }
+    let plan = str(u, "plan_type") ?? planFb ?? ""
+    var q: [QuotaRow] = [], rl = obj(u, "rate_limit")
+    if let pw = obj(rl, "primary_window") {
+        let hrs = Int(((num(pw["limit_window_seconds"]) ?? 18000) / 3600).rounded())
+        q.append(pctRow("\(hrs)h window", num(pw["used_percent"]) ?? 0, pw["reset_at"]))
+    }
+    if let sw = obj(rl, "secondary_window") {
+        let days = Int(((num(sw["limit_window_seconds"]) ?? 604800) / 86400).rounded())
+        q.append(pctRow(days == 7 ? "Weekly" : "\(days)d window", num(sw["used_percent"]) ?? 0, sw["reset_at"]))
+    }
+    return ProviderResult(id: "codex", name: "Codex", tag: ["ChatGPT", plan.isEmpty ? nil : plan.capitalized].compactMap { $0 }.joined(separator: " · "),
+                          status: rl?["limit_reached"] as? Bool == true ? "depleted" : "active",
+                          quotas: q, summary: q.isEmpty ? "No active quota windows" : nil, source: "firefox", ms: elapsed(t0))
+}
+
+// MARK: - 5. Antigravity
+
+func shortAg(_ id: String, _ fb: String) -> String {
+    ["gemini-5h": "Gemini 5h", "gemini-weekly": "Gemini 7d", "3p-5h": "3P 5h", "3p-weekly": "3P 7d"][id] ?? fb
+}
+
+func fetchAntigravity() async -> ProviderResult {
+    let t0 = nowMs()
+    if let j = readJSONFile("\(HOME)/.local/t3/caches/antigravity.json"),
+       let ul = obj(j, "usageLimits"), let wins = ul["windows"] as? [JObj], !wins.isEmpty,
+       let checked = (str(ul, "checkedAt") ?? str(j, "checkedAt")).flatMap(parseISO), Date().timeIntervalSince(checked) < 1200 {
+        let q = wins.map { pctRow(shortAg(str($0, "id") ?? "", str($0, "label") ?? "Quota"), num($0["usedPercent"]) ?? 0, $0["resetsAt"], dec: 1) }
+        return ProviderResult(id: "antigravity", name: "Antigravity", tag: str(obj(j, "auth"), "label") ?? "Google", status: "active", quotas: q, source: "t3-cache", ms: elapsed(t0))
+    }
+    let agy = FileManager.default.fileExists(atPath: "\(HOME)/.local/bin/agy") ? "\(HOME)/.local/bin/agy" : "/usr/bin/env"
+    guard let out = runCmd(agy, agy == "/usr/bin/env" ? ["agy", "usage", "--json"] : ["usage", "--json"]),
+          let d = out.data(using: .utf8), let j = try? JSONSerialization.jsonObject(with: d) as? JObj else {
+        return errRes("antigravity", "Antigravity", t0, "Could not read Antigravity usage")
+    }
+    var q: [QuotaRow] = []
+    for g in (obj(obj(j, "command"), "data")?["groups"] as? [JObj] ?? []) {
+        for b in (g["buckets"] as? [JObj] ?? []) {
+            q.append(pctRow(shortAg(str(b, "id") ?? "", str(b, "name") ?? "Quota"), max(0, min(100, (1 - (num(b["remaining_fraction"]) ?? 1)) * 100)), b["reset_time"], dec: 1))
+        }
+    }
+    return ProviderResult(id: "antigravity", name: "Antigravity", tag: "Google", status: "active", quotas: q, source: "agy-cli", ms: elapsed(t0))
+}
+
+// MARK: - 6. Grok
+
+func fetchGrok(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
+    let t0 = nowMs()
+    let ckMap = await ff.get(["grok.com", ".grok.com"], meta: meta)
+    var q: [QuotaRow] = [], tag: String? = nil, src = "firefox"
+    if !ckMap.isEmpty {
+        let ck = cookieHdr(ckMap), h = fnv(ck)
+        let hdrs = ["Cookie": ck, "Accept": "application/json", "Content-Type": "application/json", "User-Agent": FIREFOX_UA]
+        if let c = meta.read({ $0.grokTag }), c.hash == h, Date().timeIntervalSince1970 - c.ts < 86_400 { tag = c.tag }
+        let needSub = tag == nil
+        async let rlTask = httpJSON("https://grok.com/rest/rate-limits", method: "POST", headers: hdrs, body: "{\"requestKind\":\"DEFAULT\",\"modelName\":\"grok-3\"}")
+        async let subTask: JObj? = needSub ? await httpJSON("https://grok.com/rest/subscriptions", headers: hdrs).1 as? JObj : nil
+        let ((_, rlObj), subObj) = await (rlTask, subTask)
+        if let rl = rlObj as? JObj, let tot = num(rl["totalQueries"]), tot > 0 {
+            let used = max(0, tot - (num(rl["remainingQueries"]) ?? tot)), hrs = Int(((num(rl["windowSizeSeconds"]) ?? 7200) / 3600).rounded())
+            q.append(QuotaRow(label: "\(hrs)h window", usedPct: used / tot * 100, detail: "\(Int(used)) / \(Int(tot)) queries", reset: "rolling \(hrs)h"))
+        }
+        if let first = (subObj?["subscriptions"] as? [JObj])?.first {
+            let tier = str(first, "tier") ?? "", prod = str(obj(first, "google"), "productId")
+            let res = (tier.contains("PRO") || prod == "grok.pro") ? "SuperGrok" : (tier.isEmpty ? nil : tier.replacingOccurrences(of: "^SUBSCRIPTION_TIER_", with: "", options: .regularExpression))
+            if let res { tag = res; meta.write { $0.grokTag = TagCache(hash: h, tag: res, ts: Date().timeIntervalSince1970) } }
+        }
+    }
+    if let j = readJSONFile("\(HOME)/.local/t3/caches/grok.json"), let wins = obj(j, "usageLimits")?["windows"] as? [JObj] {
+        for w in wins {
+            guard let r = str(w, "resetsAt"), let d = parseISO(r), d > Date() else { continue }
+            q.append(pctRow(str(w, "label") ?? "Weekly", num(w["usedPercent"]) ?? 0, r))
+            src = q.count > 1 ? "firefox+t3" : "t3-cache"
+        }
+    }
+    guard !q.isEmpty else { return errRes("grok", "Grok", t0, "No active Grok rate-limit data found", tag: tag) }
+    return ProviderResult(id: "grok", name: "Grok", tag: tag, status: "active", quotas: q, source: src, ms: elapsed(t0))
+}
+
+// MARK: - 7. OpenCode
+
+func fetchOpenCode(meta: MetaBox) async -> ProviderResult {
+    let t0 = nowMs()
+    let dbPath = "\(HOME)/.local/share/opencode/opencode.db"
+    async let goTask: JObj? = {
+        guard let key = str(obj(readJSONFile("\(HOME)/.local/share/opencode/auth.json"), "opencode-go"), "key"), !key.isEmpty else { return nil }
+        let nk = "oc-go:\(fnv(key))"
+        if let ts = meta.read({ $0.neg[nk] }), Date().timeIntervalSince1970 - ts < 3600 { return nil }
+        let (code, res) = await httpJSON("https://opencode.ai/zen/go/v1/usage", headers: ["Authorization": "Bearer \(key)", "Accept": "application/json", "User-Agent": "ai-usage/2.0"], timeout: 3)
+        if [401, 403, 404].contains(code) { meta.write { $0.neg[nk] = Date().timeIntervalSince1970 } }
+        return res as? JObj
+    }()
+
+    let local: OpenCodeAgg? = {
+        guard let sig = fileSig(dbPath, wal: true) else { return nil }
+        let cal = Calendar.current, now = Date(), dc = cal.dateComponents([.year, .month, .day], from: now)
+        let dKey = "\(dc.year!)-\(dc.month!)-\(dc.day!)"
+        if let hit = meta.read({ $0.opencode }), hit.sig == sig, hit.dayKey == dKey { return hit }
+        let mStart = Int64(cal.date(from: cal.dateComponents([.year, .month], from: now))!.timeIntervalSince1970 * 1000)
+        let tStart = Int64(cal.startOfDay(for: now).timeIntervalSince1970 * 1000)
+        let tokSql = "COALESCE(CAST(json_extract(data,'$.tokens.input') AS REAL),0)+COALESCE(CAST(json_extract(data,'$.tokens.output') AS REAL),0)+COALESCE(CAST(json_extract(data,'$.tokens.reasoning') AS REAL),0)+COALESCE(CAST(json_extract(data,'$.tokens.cache.read') AS REAL),0)+COALESCE(CAST(json_extract(data,'$.tokens.cache.write') AS REAL),0)"
+        var turns = 0, mUsd = 0.0, tUsd = 0.0, mTok = 0.0, models: [String] = []
+        guard sqliteQuery(dbPath, "SELECT COUNT(*),COALESCE(SUM(CAST(json_extract(data,'$.cost') AS REAL)),0),COALESCE(SUM(CASE WHEN time_created>=?2 THEN CAST(json_extract(data,'$.cost') AS REAL) ELSE 0 END),0),COALESCE(SUM(\(tokSql)),0) FROM message WHERE time_created>=?1 AND json_extract(data,'$.role')='assistant'",
+                          copyIfLocked: true, bind: { s in sqlite3_bind_int64(s, 1, mStart); sqlite3_bind_int64(s, 2, tStart) }, row: { s in
+            turns = Int(sqlite3_column_int64(s, 0)); mUsd = sqlite3_column_double(s, 1); tUsd = sqlite3_column_double(s, 2); mTok = sqlite3_column_double(s, 3)
+        }) else { return nil }
+        _ = sqliteQuery(dbPath, "SELECT COALESCE(json_extract(data,'$.modelID'),'unknown') AS m,SUM(\(tokSql)) AS t FROM message WHERE time_created>=?1 AND json_extract(data,'$.role')='assistant' GROUP BY m HAVING t>0 ORDER BY t DESC LIMIT 2",
+                        copyIfLocked: true, bind: { s in sqlite3_bind_int64(s, 1, mStart) }, row: { s in
+            models.append("\(colStr(s, 0)) (\(fmtTokens(sqlite3_column_double(s, 1))))")
+        })
+        let agg = OpenCodeAgg(sig: sig, dayKey: dKey, turns: turns, monthUsd: mUsd, todayUsd: tUsd, monthTokens: mTok, topModels: models)
+        meta.write { $0.opencode = agg }
+        return agg
+    }()
+
+    let go = await goTask
+    var q: [QuotaRow] = []
+    for (lbl, k) in [("5h window", "fiveHour"), ("Weekly", "weekly")] {
+        if let w = obj(go, k), let pct = num(w["usedPercent"]) { q.append(pctRow(lbl, pct, w["resetsAt"])) }
+    }
+    if local == nil && q.isEmpty { return errRes("opencode", "OpenCode", t0, "No OpenCode database or subscription data found") }
+    return ProviderResult(id: "opencode", name: "OpenCode", tag: q.isEmpty ? "Local" : "Go", status: "active", quotas: q,
+                          summary: (local != nil && q.isEmpty) ? "\(fmtUsd(local!.monthUsd)) this month  ·  \(fmtTokens(local!.monthTokens)) tokens  ·  \(local!.turns) turns" : nil,
+                          subline: local.flatMap { $0.topModels.isEmpty ? nil : $0.topModels.joined(separator: "  ·  ") },
+                          source: q.isEmpty ? "local-db" : "opencode-go", ms: elapsed(t0))
+}
+
+// MARK: - Orchestrator
+
+func fastCachedPayload(only: Set<String>?, ttl: Double, t0: Double) -> UsagePayload? {
+    guard ttl > 0, let snap = readSnapshot(), Date().timeIntervalSince1970 - snap.ts < ttl, snap.augLimit == AUGMENT_LIMIT else { return nil }
+    let ids = only == nil ? ALL_IDS : ALL_IDS.filter { only!.contains($0) }
+    let byId = Dictionary(uniqueKeysWithValues: snap.providers.map { ($0.id, $0) })
+    let picked = ids.compactMap { byId[$0] }
+    guard picked.count == ids.count, picked.allSatisfy({ $0.error == nil }) else { return nil }
+    return UsagePayload(elapsedMs: elapsed(t0), providers: picked)
+}
+
+func fetchAll(only: Set<String>? = nil, fresh: Bool = false, ttl: Double = 60, meta: MetaBox = MetaBox()) async -> UsagePayload {
+    let t0 = nowMs()
+    if !fresh, let hit = fastCachedPayload(only: only, ttl: ttl, t0: t0) { return hit }
+    let ids = only == nil ? ALL_IDS : ALL_IDS.filter { only!.contains($0) }
+    let ff = FirefoxCookies()
+    var map: [String: ProviderResult] = [:]
+    await withTaskGroup(of: (String, ProviderResult).self) { g in
+        for id in ids {
+            g.addTask {
+                switch id {
+                case "claude": return (id, await fetchClaude(ff: ff, meta: meta))
+                case "devin": return (id, await fetchDevin())
+                case "augment": return (id, await fetchAugment(ff: ff, meta: meta))
+                case "codex": return (id, await fetchCodex(ff: ff, meta: meta))
+                case "antigravity": return (id, await fetchAntigravity())
+                case "grok": return (id, await fetchGrok(ff: ff, meta: meta))
+                default: return (id, await fetchOpenCode(meta: meta))
+                }
+            }
+        }
+        for await (id, r) in g { map[id] = r }
+    }
+    let ordered = ids.compactMap { map[$0] }
+    if only == nil { writeSnapshot(SnapshotCache(ts: Date().timeIntervalSince1970, augLimit: AUGMENT_LIMIT, providers: ordered)) }
+    meta.save()
+    return UsagePayload(elapsedMs: elapsed(t0), providers: ordered)
+}
