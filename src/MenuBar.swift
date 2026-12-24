@@ -64,235 +64,205 @@ private final class UsageStore: ObservableObject {
     }
 }
 
-private func pctColor(_ p: Double) -> Color {
-    if p >= 85 { return Color(red: 0.98, green: 0.44, blue: 0.52) }
-    if p >= 65 { return Color(red: 0.98, green: 0.75, blue: 0.24) }
-    return Color(red: 0.20, green: 0.83, blue: 0.60)
+// Design tokens: solid obsidian ledger, studio-emerald/ochre/crimson, zero blur/pills/card-walls.
+private enum Theme {
+    static let bg      = Color(red: 0.047, green: 0.047, blue: 0.055) // #0C0C0E
+    static let track   = Color(red: 0.118, green: 0.118, blue: 0.133) // #1E1E22
+    static let rule    = Color(red: 0.110, green: 0.110, blue: 0.125) // #1C1C20
+    static let ink     = Color(red: 0.925, green: 0.925, blue: 0.937) // #ECECEF
+    static let sub     = Color(red: 0.620, green: 0.620, blue: 0.655) // #9E9EA7
+    static let muted   = Color(red: 0.455, green: 0.455, blue: 0.494) // #74747E
+    static let ok      = Color(red: 0.322, green: 0.659, blue: 0.471) // #52A878
+    static let warn    = Color(red: 0.831, green: 0.580, blue: 0.227) // #D4943A
+    static let crit    = Color(red: 0.851, green: 0.325, blue: 0.373) // #D9535F
 }
 
-private func pctGrad(_ p: Double) -> LinearGradient {
-    let cols: [Color] = p >= 85
-        ? [Color(red: 0.88, green: 0.11, blue: 0.28), Color(red: 0.98, green: 0.44, blue: 0.52)]
-        : p >= 65
-        ? [Color(red: 0.85, green: 0.47, blue: 0.04), Color(red: 0.98, green: 0.75, blue: 0.24)]
-        : [Color(red: 0.06, green: 0.72, blue: 0.51), Color(red: 0.20, green: 0.83, blue: 0.60)]
-    return LinearGradient(colors: cols, startPoint: .leading, endPoint: .trailing)
-}
+private func pctColor(_ p: Double) -> Color { p >= 85 ? Theme.crit : p >= 65 ? Theme.warn : Theme.ok }
 
 private func segColor(_ name: String) -> Color {
     switch name {
-    case "green1": return Color(red: 0.20, green: 0.83, blue: 0.60) // emerald-mint
-    case "green2": return Color(red: 0.43, green: 0.91, blue: 0.72) // soft mint
-    case "green3": return Color(red: 0.02, green: 0.59, blue: 0.41) // deep emerald
-    case "green4": return Color(red: 0.06, green: 0.72, blue: 0.51) // jade
-    case "green5": return Color(red: 0.02, green: 0.47, blue: 0.34) // forest
-    default: return Color(red: 0.20, green: 0.83, blue: 0.60)
+    case "green1": return Color(red: 0.322, green: 0.659, blue: 0.471) // #52A878 studio sage-emerald
+    case "green2": return Color(red: 0.494, green: 0.769, blue: 0.608) // #7EC49B soft mint
+    case "green3": return Color(red: 0.176, green: 0.431, blue: 0.306) // #2D6E4E deep pine
+    case "green4": return Color(red: 0.239, green: 0.549, blue: 0.388) // #3D8C63 moss
+    case "green5": return Color(red: 0.125, green: 0.322, blue: 0.227) // #20523A dark forest
+    default: return Theme.ok
     }
 }
 
-private struct ProviderCard: View {
+private struct ProviderRow: View {
     let p: ProviderResult
 
-    private var accent: Color {
-        if p.error != nil || p.status == "depleted" { return Color(red: 0.98, green: 0.44, blue: 0.52) }
+    private var iconTint: Color {
+        if p.error != nil || p.status == "depleted" { return Theme.crit }
         switch p.id {
-        case "claude": return Color(red: 0.91, green: 0.53, blue: 0.38)
-        case "devin": return Color(red: 0.18, green: 0.82, blue: 0.78)
-        case "augment": return Color(red: 0.14, green: 0.82, blue: 0.92)
-        case "codex": return Color(red: 0.20, green: 0.83, blue: 0.60)
-        case "antigravity": return Color(red: 0.44, green: 0.68, blue: 1.0)
-        case "grok": return Color(red: 0.92, green: 0.92, blue: 0.95)
-        case "opencode": return Color(red: 0.70, green: 0.58, blue: 1.0)
-        default: return Color(red: 0.60, green: 0.65, blue: 0.75)
+        case "claude": return Color(red: 0.85, green: 0.52, blue: 0.38)
+        case "devin": return Color(red: 0.28, green: 0.72, blue: 0.68)
+        case "augment": return Color(red: 0.26, green: 0.70, blue: 0.78)
+        case "codex": return Color(red: 0.32, green: 0.66, blue: 0.47)
+        case "antigravity": return Color(red: 0.46, green: 0.64, blue: 0.92)
+        case "grok": return Theme.ink
+        case "opencode": return Color(red: 0.64, green: 0.56, blue: 0.86)
+        default: return Theme.sub
         }
     }
 
     var body: some View {
+        let isEnded = p.quotas.isEmpty && p.error == nil
         let hdrReset = (p.quotas.count == 1 && !p.quotas[0].detail.hasSuffix("% used")) ? p.quotas[0].reset : nil
-        VStack(alignment: .leading, spacing: 11) {
-            HStack(spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(accent.opacity(0.14))
-                        .frame(width: 24, height: 24)
-                    if let img = ProviderIcons.image(p.id) {
-                        Image(nsImage: img).renderingMode(.template).resizable().aspectRatio(contentMode: .fit)
-                            .frame(width: 13, height: 13).foregroundStyle(accent)
-                    } else {
-                        Circle().fill(accent).frame(width: 7, height: 7)
-                    }
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                if let img = ProviderIcons.image(p.id) {
+                    Image(nsImage: img).renderingMode(.template).resizable().aspectRatio(contentMode: .fit)
+                        .frame(width: 14, height: 14).foregroundStyle(iconTint)
+                } else {
+                    Circle().fill(iconTint).frame(width: 7, height: 7)
                 }
                 Text(p.name)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(Color(white: 0.96))
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(isEnded ? Theme.sub : Theme.ink)
                 if let tag = p.tag, !tag.isEmpty {
                     Text(tag)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(Color(white: 0.62))
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                        .lineLimit(1)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.muted)
                 }
-                Spacer(minLength: 4)
                 if p.status == "depleted" {
-                    Text("depleted")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.98, green: 0.44, blue: 0.52))
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(Color(red: 0.98, green: 0.44, blue: 0.52).opacity(0.14), in: Capsule())
+                    Text("Depleted")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Theme.crit)
+                }
+                Spacer()
+                if isEnded, let s = p.summary {
+                    Text(s).font(.system(size: 12)).foregroundStyle(Theme.muted)
                 } else if let r = hdrReset {
-                    Text(r)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Color(white: 0.42))
-                        .lineLimit(1)
+                    Text(r).font(.system(size: 11.5)).foregroundStyle(Theme.muted)
                 }
             }
 
             if let err = p.error {
-                Text(err).font(.system(size: 11.5)).foregroundStyle(Color(red: 0.98, green: 0.44, blue: 0.52)).fixedSize(horizontal: false, vertical: true)
-            } else {
-                VStack(alignment: .leading, spacing: 10) {
+                Text(err).font(.system(size: 12)).foregroundStyle(Theme.crit).padding(.leading, 22)
+            } else if !p.quotas.isEmpty {
+                VStack(alignment: .leading, spacing: 7) {
                     ForEach(p.quotas) { q in
                         let pctOnly = q.detail.hasSuffix("% used"), cl = min(max(q.usedPct, 0), 100)
-                        let metaText = pctOnly ? (q.reset ?? "") : q.detail
+                        let rightMeta = pctOnly ? (q.reset ?? "") : q.detail
                         VStack(alignment: .leading, spacing: 5) {
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            HStack(spacing: 14) {
                                 Text(q.label)
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(Color(white: 0.68))
-                                Spacer(minLength: 6)
-                                if !metaText.isEmpty {
-                                    Text(metaText)
-                                        .font(.system(size: 10.5, design: pctOnly ? .default : .monospaced))
-                                        .foregroundStyle(Color(white: 0.44))
-                                        .lineLimit(1)
-                                }
-                                Text(String(format: "%.1f%%", q.usedPct))
-                                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(pctColor(q.usedPct))
-                            }
-                            GeometryReader { g in
-                                let w = g.size.width
-                                ZStack(alignment: .leading) {
-                                    Capsule().fill(Color.white.opacity(0.07))
-                                    if let segs = q.segments, !segs.isEmpty {
-                                        HStack(spacing: 2) {
-                                            ForEach(segs) { s in
-                                                let sw = max(4, w * (min(max(s.pct, 0), 100) / 100))
-                                                Rectangle().fill(segColor(s.color)).frame(width: sw)
-                                            }
-                                        }.frame(maxWidth: w, alignment: .leading).clipShape(Capsule())
-                                    } else {
-                                        let f = cl > 0 ? max(4, w * (cl / 100)) : 0
-                                        if f > 0 { Capsule().fill(pctGrad(cl)).frame(width: min(w, f)) }
-                                    }
-                                }
-                            }.frame(height: 7)
-                            if let segs = q.segments, !segs.isEmpty {
-                                HStack(spacing: 12) {
-                                    ForEach(segs) { s in
-                                        HStack(spacing: 5) {
-                                            Circle().fill(segColor(s.color)).frame(width: 6, height: 6)
-                                            Text("\(s.label) \(Int(s.pct.rounded()))%")
-                                                .font(.system(size: 10.5, weight: .medium))
-                                                .foregroundStyle(Color(white: 0.56))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Theme.sub)
+                                    .frame(width: 82, alignment: .leading)
+                                    .lineLimit(1)
+
+                                GeometryReader { g in
+                                    let w = g.size.width
+                                    ZStack(alignment: .leading) {
+                                        RoundedRectangle(cornerRadius: 2, style: .continuous).fill(Theme.track)
+                                        if let segs = q.segments, !segs.isEmpty {
+                                            HStack(spacing: 2) {
+                                                ForEach(segs) { s in
+                                                    let sw = max(3, w * (min(max(s.pct, 0), 100) / 100))
+                                                    Rectangle().fill(segColor(s.color)).frame(width: sw)
+                                                }
+                                            }.frame(maxWidth: w, alignment: .leading).clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
+                                        } else {
+                                            let f = cl > 0 ? max(3, w * (cl / 100)) : 0
+                                            if f > 0 { RoundedRectangle(cornerRadius: 2, style: .continuous).fill(pctColor(cl)).frame(width: min(w, f)) }
                                         }
                                     }
-                                }.padding(.top, 1)
+                                }.frame(height: 5)
+
+                                Text(String(format: "%.1f%%", q.usedPct))
+                                    .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(pctColor(q.usedPct))
+                                    .frame(width: 48, alignment: .trailing)
+
+                                Text(rightMeta)
+                                    .font(.system(size: 11.5, design: pctOnly ? .default : .monospaced))
+                                    .foregroundStyle(pctOnly ? Theme.muted : Theme.sub)
+                                    .frame(width: 148, alignment: .trailing)
+                                    .lineLimit(1)
+                            }
+                            if let segs = q.segments, !segs.isEmpty {
+                                HStack(spacing: 14) {
+                                    ForEach(segs) { s in
+                                        HStack(spacing: 5) {
+                                            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                                                .fill(segColor(s.color)).frame(width: 7, height: 7)
+                                            Text("\(s.label) \(Int(s.pct.rounded()))%")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(Theme.muted)
+                                        }
+                                    }
+                                }.padding(.leading, 96)
                             }
                         }
                     }
-                }
-                if let s = p.summary, !s.isEmpty {
-                    Text(s).font(.system(size: 11.5)).foregroundStyle(Color(white: 0.50)).fixedSize(horizontal: false, vertical: true)
-                }
+                }.padding(.leading, 22)
+
                 if let sub = p.subline, !sub.isEmpty {
-                    Text(sub).font(.system(size: 10.5)).foregroundStyle(Color(white: 0.44)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    Text(sub)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                        .padding(.leading, 118)
                 }
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(Color(red: 0.067, green: 0.067, blue: 0.082), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white.opacity(0.07), lineWidth: 1))
     }
 }
 
 private struct PopoverView: View {
     @ObservedObject var store: UsageStore
     private static let tf: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm"; return f }()
-    private let cols = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
 
     var body: some View {
-        let active = store.providers.filter { !$0.quotas.isEmpty || $0.error != nil }
-        let inactive = store.providers.filter { $0.quotas.isEmpty && $0.error == nil }
-
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text("AI Usage")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(Color(white: 0.98))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Theme.ink)
+                Spacer()
                 if store.isLoading {
                     ProgressView().controlSize(.small).scaleEffect(0.7)
                 } else if let t = store.lastUpdated {
-                    Text("Updated \(Self.tf.string(from: t))")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(Color(white: 0.42))
+                    Text(Self.tf.string(from: t))
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(Theme.muted)
                 }
-                Spacer()
                 Button { store.refresh() } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "arrow.clockwise").font(.system(size: 10.5, weight: .medium))
-                        Text("Refresh").font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(Color(white: 0.72))
-                    .padding(.horizontal, 9).padding(.vertical, 5)
-                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1))
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Theme.sub)
                 }
-                .buttonStyle(.plain).disabled(store.isLoading)
+                .buttonStyle(.plain)
+                .disabled(store.isLoading)
+                .help("Refresh (⌘R)")
             }
+            .padding(.bottom, 16)
+
+            Rectangle().fill(Theme.rule).frame(height: 1)
 
             if store.providers.isEmpty {
                 HStack { Spacer(); ProgressView("Loading usage...").controlSize(.small); Spacer() }.padding(.vertical, 36)
             } else {
-                LazyVGrid(columns: cols, spacing: 12) {
-                    ForEach(active) { p in ProviderCard(p: p) }
-                }
-                ForEach(inactive) { p in
-                    HStack(spacing: 8) {
-                        if let img = ProviderIcons.image(p.id) {
-                            Image(nsImage: img).renderingMode(.template).resizable().aspectRatio(contentMode: .fit)
-                                .frame(width: 13, height: 13).foregroundStyle(Color(red: 0.70, green: 0.58, blue: 1.0))
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(store.providers.enumerated()), id: \.element.id) { idx, p in
+                        ProviderRow(p: p)
+                            .padding(.vertical, 13)
+                        if idx < store.providers.count - 1 {
+                            Rectangle().fill(Theme.rule).frame(height: 1)
                         }
-                        Text(p.name).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Color(white: 0.82))
-                        if let tag = p.tag, !tag.isEmpty {
-                            Text(tag).font(.system(size: 10, weight: .medium)).foregroundStyle(Color(white: 0.50))
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                        }
-                        Spacer()
-                        if let s = p.summary { Text(s).font(.system(size: 11.5)).foregroundStyle(Color(white: 0.46)) }
                     }
-                    .padding(.horizontal, 14).padding(.vertical, 10)
-                    .background(Color(red: 0.067, green: 0.067, blue: 0.082), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.white.opacity(0.06), lineWidth: 1))
                 }
-            }
-
-            HStack(spacing: 10) {
-                Text(store.elapsedMs.map { "\($0)ms · auto-sync 5m" } ?? "auto-sync 5m")
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(Color(white: 0.34))
-                Spacer()
-                Text("esc close · ⌘R refresh · ⌘Q quit")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(Color(white: 0.34))
             }
         }
-        .padding(22)
-        .frame(width: 740)
-        .background(Color(red: 0.031, green: 0.031, blue: 0.043).opacity(0.96))
+        .padding(.horizontal, 28)
+        .padding(.top, 22)
+        .padding(.bottom, 12)
+        .frame(width: 680)
+        .background(Theme.bg)
     }
 }
 
@@ -321,26 +291,20 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         ProviderIcons.warmUp()
 
         let hv = NSHostingView(rootView: PopoverView(store: store))
-        hv.translatesAutoresizingMaskIntoConstraints = false
+        hv.wantsLayer = true
+        hv.layer?.cornerRadius = 12
+        hv.layer?.masksToBounds = true
+        hv.layer?.borderWidth = 1
+        hv.layer?.borderColor = NSColor(red: 0.133, green: 0.133, blue: 0.153, alpha: 1).cgColor
         hosting = hv
 
-        let ve = NSVisualEffectView()
-        ve.material = .hudWindow; ve.blendingMode = .behindWindow; ve.state = .active
-        ve.wantsLayer = true; ve.layer?.cornerRadius = 18; ve.layer?.masksToBounds = true
-        ve.layer?.borderWidth = 1; ve.layer?.borderColor = NSColor.white.withAlphaComponent(0.11).cgColor
-        ve.addSubview(hv)
-        NSLayoutConstraint.activate([
-            hv.topAnchor.constraint(equalTo: ve.topAnchor), hv.bottomAnchor.constraint(equalTo: ve.bottomAnchor),
-            hv.leadingAnchor.constraint(equalTo: ve.leadingAnchor), hv.trailingAnchor.constraint(equalTo: ve.trailingAnchor),
-        ])
-
-        let p = InstantPanel(contentRect: NSRect(x: 0, y: 0, width: 740, height: 420),
+        let p = InstantPanel(contentRect: NSRect(x: 0, y: 0, width: 680, height: 480),
                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         p.appearance = NSAppearance(named: .darkAqua)
         p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true; p.hidesOnDeactivate = false
         p.level = .floating; p.animationBehavior = .none; p.isMovableByWindowBackground = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-        p.contentView = ve
+        p.contentView = hv
         panel = p
 
         store.onUpdate = { [weak self] in self?.resizePanel(keepTop: true) }
@@ -368,7 +332,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func resizePanel(keepTop: Bool) {
         hosting.layoutSubtreeIfNeeded()
-        let size = NSSize(width: 740, height: max(180, hosting.fittingSize.height))
+        let size = NSSize(width: 680, height: max(180, hosting.fittingSize.height))
         if keepTop && panel.isVisible {
             let old = panel.frame
             panel.setFrame(NSRect(x: old.origin.x, y: old.maxY - size.height, width: size.width, height: size.height), display: true)
@@ -392,7 +356,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         centerOnActiveScreen()
         panel.orderFrontRegardless()
         panel.makeKey()
-        NSApp.deactivate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { NSApp.deactivate() }
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor in self?.closePanel() }
         }
@@ -411,13 +375,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         guard panel.isVisible else { return }
         lastToggle = Date().timeIntervalSince1970
         panel.orderOut(nil)
-        NSApp.deactivate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { NSApp.deactivate() }
         if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
         if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
     }
 
     private func toggle() {
-        guard Date().timeIntervalSince1970 - lastToggle > 0.15 else { return }
+        guard Date().timeIntervalSince1970 - lastToggle > 0.30 else { return }
         panel.isVisible ? closePanel() : openPanel()
     }
 }
