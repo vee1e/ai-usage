@@ -360,11 +360,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         toggle(); return false
     }
 
-    func applicationDidBecomeActive(_ notification: Notification) {
-        if panel.isVisible && Date().timeIntervalSince1970 - lastToggle > 0.25 {
-            closePanel()
-        }
-    }
+    func applicationDidBecomeActive(_ notification: Notification) { toggle() }
 
     func application(_ application: NSApplication, open urls: [URL]) { toggle() }
 
@@ -415,6 +411,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         guard panel.isVisible else { return }
         lastToggle = Date().timeIntervalSince1970
         panel.orderOut(nil)
+        NSApp.deactivate()
         if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
         if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
     }
