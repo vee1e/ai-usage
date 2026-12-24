@@ -268,7 +268,7 @@ actor FirefoxCookies {
 
 func parseClaude(_ d: JObj, tag: String?, src: String, t0: Double) -> ProviderResult {
     var q: [QuotaRow] = []
-    for (lbl, k) in [("5h window", "five_hour"), ("7d window", "seven_day"), ("7d opus", "seven_day_opus"), ("7d sonnet", "seven_day_sonnet")] {
+    for (lbl, k) in [("5h", "five_hour"), ("Weekly", "seven_day"), ("Weekly Opus", "seven_day_opus"), ("Weekly Sonnet", "seven_day_sonnet")] {
         if let o = obj(d, k), let pct = num(o["utilization"]) { q.append(pctRow(lbl, pct, o["resets_at"])) }
     }
     if let ex = obj(d, "extra_usage"), ex["is_enabled"] as? Bool == true, let lim = num(ex["monthly_limit"]) {
@@ -353,7 +353,7 @@ func fetchDevin() async -> ProviderResult {
     let tag = [str(di, "accountDisplayName"), pi["isEnterprise"] as? Bool == true ? "Enterprise" : str(pi, "planName")].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     var q: [QuotaRow] = []
     let lim = num(ps["acuLimit"]) ?? num(ps["primaryAcuLimit"]) ?? 0, used = num(ps["acuConsumed"]) ?? 0
-    if lim > 0 { q.append(QuotaRow(label: "Cycle ACUs", usedPct: used / lim * 100, detail: "\(String(format: "%.2f", used)) / \(Int(lim)) ACUs", reset: fmtReset(ps["planEnd"]))) }
+    if lim > 0 { q.append(QuotaRow(label: "Cycle", usedPct: used / lim * 100, detail: "\(String(format: "%.2f", used)) / \(Int(lim)) ACUs", reset: fmtReset(ps["planEnd"]))) }
     for (lbl, rk, tk) in [("Daily", "dailyQuotaRemainingPercent", "dailyQuotaResetAtUnix"), ("Weekly", "weeklyQuotaRemainingPercent", "weeklyQuotaResetAtUnix")] {
         if let rem = num(ps[rk]) { q.append(pctRow(lbl, max(0, 100 - rem), ps[tk])) }
     }
@@ -493,11 +493,11 @@ func fetchCodex(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
     var q: [QuotaRow] = [], rl = obj(u, "rate_limit")
     if let pw = obj(rl, "primary_window") {
         let hrs = Int(((num(pw["limit_window_seconds"]) ?? 18000) / 3600).rounded())
-        q.append(pctRow("\(hrs)h window", num(pw["used_percent"]) ?? 0, pw["reset_at"]))
+        q.append(pctRow("\(hrs)h", num(pw["used_percent"]) ?? 0, pw["reset_at"]))
     }
     if let sw = obj(rl, "secondary_window") {
         let days = Int(((num(sw["limit_window_seconds"]) ?? 604800) / 86400).rounded())
-        q.append(pctRow(days == 7 ? "Weekly" : "\(days)d window", num(sw["used_percent"]) ?? 0, sw["reset_at"]))
+        q.append(pctRow(days == 7 ? "Weekly" : "\(days)d", num(sw["used_percent"]) ?? 0, sw["reset_at"]))
     }
     return ProviderResult(id: "codex", name: "Codex", tag: ["ChatGPT", plan.isEmpty ? nil : plan.capitalized].compactMap { $0 }.joined(separator: " · "),
                           status: rl?["limit_reached"] as? Bool == true ? "depleted" : "active",
@@ -507,7 +507,7 @@ func fetchCodex(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
 // MARK: - 5. Antigravity
 
 func shortAg(_ id: String, _ fb: String) -> String {
-    ["gemini-5h": "Gemini 5h", "gemini-weekly": "Gemini 7d"][id] ?? fb
+    ["gemini-5h": "5h", "gemini-weekly": "Weekly"][id] ?? fb
 }
 
 func isThirdPartyAg(_ id: String, _ label: String) -> Bool {
@@ -630,7 +630,7 @@ func fetchGrok(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
             let (_, rlObj) = await httpJSON("https://grok.com/rest/rate-limits", method: "POST", headers: hdrs, body: "{\"requestKind\":\"DEFAULT\",\"modelName\":\"grok-4\"}")
             if let rl = rlObj as? JObj, let tot = num(rl["totalQueries"]), tot > 0 {
                 let used = max(0, tot - (num(rl["remainingQueries"]) ?? tot)), hrs = Int(((num(rl["windowSizeSeconds"]) ?? 7200) / 3600).rounded())
-                q.append(QuotaRow(label: "\(hrs)h window", usedPct: used / tot * 100, detail: "\(Int(used)) / \(Int(tot)) queries", reset: "rolling \(hrs)h"))
+                q.append(QuotaRow(label: "\(hrs)h", usedPct: used / tot * 100, detail: "\(Int(used)) / \(Int(tot)) queries", reset: "rolling \(hrs)h"))
                 if used >= tot { status = "depleted" }
             }
         }
@@ -666,7 +666,7 @@ func fetchOpenCode(meta: MetaBox) async -> ProviderResult {
         return errRes("opencode", "OpenCode", t0, code == 0 ? "Could not reach OpenCode API" : "HTTP \(code) from OpenCode API", tag: "Go")
     }
     var q: [QuotaRow] = []
-    for (lbl, k) in [("5h window", "fiveHour"), ("Weekly", "weekly")] {
+    for (lbl, k) in [("5h", "fiveHour"), ("Weekly", "weekly")] {
         if let w = obj(go, k), let pct = num(w["usedPercent"]) { q.append(pctRow(lbl, pct, w["resetsAt"])) }
     }
     return ProviderResult(id: "opencode", name: "OpenCode", tag: "Go", status: "active", quotas: q,

@@ -73,11 +73,12 @@ private enum Theme {
     static let sub     = Color(red: 0.620, green: 0.620, blue: 0.655) // #9E9EA7
     static let muted   = Color(red: 0.455, green: 0.455, blue: 0.494) // #74747E
     static let accent  = Color(red: 0.322, green: 0.659, blue: 0.471) // #52A878
+    static let warn    = Color(red: 0.831, green: 0.580, blue: 0.227) // #D4943A
     static let crit    = Color(red: 0.851, green: 0.325, blue: 0.373) // #D9535F
 }
 
-private func pctColor(_ p: Double) -> Color { p >= 85 ? Theme.crit : Theme.ink }
-private func barColor(_ p: Double) -> Color { p >= 85 ? Theme.crit : Theme.accent }
+private func pctColor(_ p: Double) -> Color { p >= 85 ? Theme.crit : p >= 65 ? Theme.warn : Theme.ink }
+private func barColor(_ p: Double) -> Color { p >= 85 ? Theme.crit : p >= 65 ? Theme.warn : Theme.accent }
 
 private func segColor(_ name: String) -> Color {
     switch name {
