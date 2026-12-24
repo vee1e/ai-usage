@@ -207,6 +207,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var vfx: NSVisualEffectView!
     private let store = UsageStore()
     private var activity: NSObjectProtocol?
+    private var sigSource: DispatchSourceSignal?
     private var globalClickMonitor: Any?
     private var localKeyMonitor: Any?
 
@@ -267,6 +268,21 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         store.onUpdate = { [weak self] in self?.resizePanel(keepTop: true) }
         store.start()
         resizePanel(keepTop: false)
+
+        signal(SIGUSR1, SIG_IGN)
+        let sig = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+        sig.setEventHandler { [weak self] in self?.toggle(nil) }
+        sig.resume()
+        sigSource = sig
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        toggle(nil)
+        return false
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        toggle(nil)
     }
 
     private func resizePanel(keepTop: Bool) {
@@ -309,7 +325,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         positionUnderButton(b)
-        panel.orderFront(nil)
+        panel.orderFrontRegardless()
         b.highlight(true)
 
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
