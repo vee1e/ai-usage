@@ -108,6 +108,7 @@ private struct ProviderCard: View {
     }
 
     var body: some View {
+        let hdrReset = (p.quotas.count == 1 && !p.quotas[0].detail.hasSuffix("% used")) ? p.quotas[0].reset : nil
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 8) {
                 ZStack {
@@ -139,6 +140,11 @@ private struct ProviderCard: View {
                         .foregroundStyle(Color(red: 0.98, green: 0.44, blue: 0.52))
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(Color(red: 0.98, green: 0.44, blue: 0.52).opacity(0.14), in: Capsule())
+                } else if let r = hdrReset {
+                    Text(r)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color(white: 0.42))
+                        .lineLimit(1)
                 }
             }
 
@@ -148,7 +154,7 @@ private struct ProviderCard: View {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(p.quotas) { q in
                         let pctOnly = q.detail.hasSuffix("% used"), cl = min(max(q.usedPct, 0), 100)
-                        let metaText = pctOnly ? (q.reset ?? "") : [q.detail, q.reset].compactMap { $0 }.joined(separator: " · ")
+                        let metaText = pctOnly ? (q.reset ?? "") : q.detail
                         VStack(alignment: .leading, spacing: 5) {
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 Text(q.label)
@@ -304,6 +310,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var sigSource: DispatchSourceSignal?
     private var clickMonitor: Any?
     private var keyMonitor: Any?
+    private var lastToggle: Double = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -353,6 +360,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         toggle(); return false
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if panel.isVisible && Date().timeIntervalSince1970 - lastToggle > 0.25 {
+            closePanel()
+        }
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) { toggle() }
 
     func applicationDidHide(_ notification: Notification) { closePanel() }
@@ -379,9 +392,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func openPanel() {
+        lastToggle = Date().timeIntervalSince1970
         centerOnActiveScreen()
         panel.orderFrontRegardless()
         panel.makeKey()
+        NSApp.deactivate()
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor in self?.closePanel() }
         }
@@ -398,12 +413,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func closePanel() {
         guard panel.isVisible else { return }
+        lastToggle = Date().timeIntervalSince1970
         panel.orderOut(nil)
         if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
         if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
     }
 
-    private func toggle() { panel.isVisible ? closePanel() : openPanel() }
+    private func toggle() {
+        guard Date().timeIntervalSince1970 - lastToggle > 0.15 else { return }
+        panel.isVisible ? closePanel() : openPanel()
+    }
 }
 
 @main
