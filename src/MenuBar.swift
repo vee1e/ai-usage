@@ -18,6 +18,7 @@ private enum ProviderIcons {
         guard let s = b64[id], let d = Data(base64Encoded: s), let img = NSImage(data: d) else { return nil }
         img.isTemplate = true; cache[id] = img; return img
     }
+    static func warmUp() { for id in b64.keys { _ = image(id) } }
     static func barIcon(hasError: Bool) -> NSImage? {
         let cfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
         let img = NSImage(systemSymbolName: hasError ? "exclamationmark.triangle" : "chart.bar.fill", accessibilityDescription: "AI Usage")?.withSymbolConfiguration(cfg)
@@ -32,6 +33,7 @@ private final class UsageStore: ObservableObject {
     @Published var lastUpdated: Date?
     @Published var isLoading = false
     var onStatusChange: ((Bool) -> Void)?
+    var onUpdate: (() -> Void)?
     private let meta = MetaBox()
     private var timer: Timer?
 
@@ -40,15 +42,16 @@ private final class UsageStore: ObservableObject {
             providers = snap.providers
             lastUpdated = Date(timeIntervalSince1970: snap.ts)
             onStatusChange?(!snap.providers.isEmpty && snap.providers.allSatisfy { $0.error != nil })
+            onUpdate?()
         }
         refresh()
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 120, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
     }
 
-    func refreshIfStale(_ maxAge: TimeInterval = 60) {
+    func refreshIfStale(_ maxAge: TimeInterval = 90) {
         if let last = lastUpdated, Date().timeIntervalSince(last) < maxAge { return }
         refresh()
     }
@@ -57,12 +60,13 @@ private final class UsageStore: ObservableObject {
         guard !isLoading else { return }
         isLoading = true
         let box = meta
-        Task.detached(priority: .utility) {
+        Task.detached(priority: .userInitiated) {
             let payload = await fetchAll(fresh: true, meta: box)
             let failed = !payload.providers.isEmpty && payload.providers.allSatisfy { $0.error != nil }
             await MainActor.run {
                 self.providers = payload.providers; self.elapsedMs = payload.elapsedMs
                 self.lastUpdated = Date(); self.isLoading = false; self.onStatusChange?(failed)
+                self.onUpdate?()
             }
         }
     }
@@ -182,7 +186,7 @@ private struct PopoverView: View {
             }
             Divider()
             HStack {
-                Text(store.elapsedMs.map { "\($0)ms · every 5m" } ?? "Refreshes every 5m").font(.system(size: 10)).foregroundStyle(.tertiary)
+                Text(store.elapsedMs.map { "\($0)ms · every 2m" } ?? "Refreshes every 2m").font(.system(size: 10)).foregroundStyle(.tertiary)
                 Spacer()
                 Button("Quit") { NSApp.terminate(nil) }.buttonStyle(.borderless).font(.system(size: 11)).foregroundStyle(.secondary)
             }
@@ -190,30 +194,135 @@ private struct PopoverView: View {
     }
 }
 
+private final class InstantPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
 @MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var item: NSStatusItem!
-    private var popover: NSPopover!
+    private var panel: InstantPanel!
+    private var hosting: NSHostingView<PopoverView>!
+    private var vfx: NSVisualEffectView!
     private let store = UsageStore()
+    private var activity: NSObjectProtocol?
+    private var globalClickMonitor: Any?
+    private var localKeyMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Instant menu bar usage popover"
+        )
+        ProviderIcons.warmUp()
+
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let b = item.button {
             b.image = ProviderIcons.barIcon(hasError: false); b.toolTip = "AI Usage"
             b.action = #selector(toggle(_:)); b.target = self
+            b.sendAction(on: [.leftMouseDown])
         }
+
+        let hv = NSHostingView(rootView: PopoverView(store: store))
+        hv.translatesAutoresizingMaskIntoConstraints = false
+        hosting = hv
+
+        let ve = NSVisualEffectView()
+        ve.material = .popover
+        ve.blendingMode = .behindWindow
+        ve.state = .active
+        ve.wantsLayer = true
+        ve.layer?.cornerRadius = 12
+        ve.layer?.masksToBounds = true
+        ve.layer?.borderWidth = 0.5
+        ve.layer?.borderColor = NSColor.separatorColor.cgColor
+        ve.addSubview(hv)
+        NSLayoutConstraint.activate([
+            hv.topAnchor.constraint(equalTo: ve.topAnchor),
+            hv.bottomAnchor.constraint(equalTo: ve.bottomAnchor),
+            hv.leadingAnchor.constraint(equalTo: ve.leadingAnchor),
+            hv.trailingAnchor.constraint(equalTo: ve.trailingAnchor),
+        ])
+        vfx = ve
+
+        let p = InstantPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 416, height: 320),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.level = .statusBar
+        p.animationBehavior = .none
+        p.isMovable = false
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        p.contentView = ve
+        panel = p
+
         store.onStatusChange = { [weak self] err in self?.item.button?.image = ProviderIcons.barIcon(hasError: err) }
+        store.onUpdate = { [weak self] in self?.resizePanel(keepTop: true) }
         store.start()
-        let host = NSHostingController(rootView: PopoverView(store: store))
-        host.sizingOptions = .preferredContentSize
-        popover = NSPopover(); popover.behavior = .transient; popover.animates = true; popover.contentViewController = host
+        resizePanel(keepTop: false)
+    }
+
+    private func resizePanel(keepTop: Bool) {
+        hosting.layoutSubtreeIfNeeded()
+        let fit = hosting.fittingSize
+        let size = NSSize(width: 416, height: max(120, fit.height))
+        if keepTop && panel.isVisible {
+            let old = panel.frame
+            let newFrame = NSRect(x: old.origin.x, y: old.maxY - size.height, width: size.width, height: size.height)
+            panel.setFrame(newFrame, display: true)
+        } else {
+            panel.setContentSize(size)
+        }
+    }
+
+    private func positionUnderButton(_ b: NSStatusBarButton) {
+        guard let bw = b.window else { return }
+        let rect = bw.convertToScreen(b.convert(b.bounds, to: nil))
+        let sz = panel.frame.size
+        let screen = bw.screen ?? NSScreen.main
+        let vis = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        var x = rect.midX - sz.width / 2
+        x = min(max(vis.minX + 8, x), vis.maxX - sz.width - 8)
+        let y = rect.minY - sz.height - 6
+        panel.setFrameOrigin(NSPoint(x: x.rounded(), y: y.rounded()))
+    }
+
+    private func closePanel() {
+        guard panel.isVisible else { return }
+        panel.orderOut(nil)
+        item.button?.highlight(false)
+        if let m = globalClickMonitor { NSEvent.removeMonitor(m); globalClickMonitor = nil }
+        if let m = localKeyMonitor { NSEvent.removeMonitor(m); localKeyMonitor = nil }
     }
 
     @objc private func toggle(_ sender: AnyObject?) {
         guard let b = item.button else { return }
-        if popover.isShown { popover.performClose(sender) }
-        else { store.refreshIfStale(60); popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY); popover.contentViewController?.view.window?.makeKey() }
+        if panel.isVisible {
+            closePanel()
+            return
+        }
+        positionUnderButton(b)
+        panel.orderFront(nil)
+        b.highlight(true)
+
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor in self?.closePanel() }
+        }
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
+            if ev.keyCode == 53 { self?.closePanel(); return nil }
+            return ev
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            self?.store.refreshIfStale(90)
+        }
     }
 }
 
