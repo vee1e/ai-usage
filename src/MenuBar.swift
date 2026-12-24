@@ -68,25 +68,25 @@ private final class UsageStore: ObservableObject {
 private enum Theme {
     static let bg      = Color(red: 0.047, green: 0.047, blue: 0.055) // #0C0C0E
     static let track   = Color(red: 0.118, green: 0.118, blue: 0.133) // #1E1E22
-    static let rule    = Color(red: 0.110, green: 0.110, blue: 0.125) // #1C1C20
+    static let rule    = Color(red: 0.102, green: 0.102, blue: 0.118) // #1A1A1E
     static let ink     = Color(red: 0.925, green: 0.925, blue: 0.937) // #ECECEF
     static let sub     = Color(red: 0.620, green: 0.620, blue: 0.655) // #9E9EA7
     static let muted   = Color(red: 0.455, green: 0.455, blue: 0.494) // #74747E
-    static let ok      = Color(red: 0.322, green: 0.659, blue: 0.471) // #52A878
-    static let warn    = Color(red: 0.831, green: 0.580, blue: 0.227) // #D4943A
+    static let accent  = Color(red: 0.322, green: 0.659, blue: 0.471) // #52A878
     static let crit    = Color(red: 0.851, green: 0.325, blue: 0.373) // #D9535F
 }
 
-private func pctColor(_ p: Double) -> Color { p >= 85 ? Theme.crit : p >= 65 ? Theme.warn : Theme.ok }
+private func pctColor(_ p: Double) -> Color { p >= 85 ? Theme.crit : Theme.ink }
+private func barColor(_ p: Double) -> Color { p >= 85 ? Theme.crit : Theme.accent }
 
 private func segColor(_ name: String) -> Color {
     switch name {
-    case "green1": return Color(red: 0.322, green: 0.659, blue: 0.471) // #52A878 studio sage-emerald
-    case "green2": return Color(red: 0.494, green: 0.769, blue: 0.608) // #7EC49B soft mint
-    case "green3": return Color(red: 0.176, green: 0.431, blue: 0.306) // #2D6E4E deep pine
-    case "green4": return Color(red: 0.239, green: 0.549, blue: 0.388) // #3D8C63 moss
-    case "green5": return Color(red: 0.125, green: 0.322, blue: 0.227) // #20523A dark forest
-    default: return Theme.ok
+    case "green1": return Color(red: 0.322, green: 0.659, blue: 0.471) // #52A878
+    case "green2": return Color(red: 0.494, green: 0.769, blue: 0.608) // #7EC49B
+    case "green3": return Color(red: 0.176, green: 0.431, blue: 0.306) // #2D6E4E
+    case "green4": return Color(red: 0.239, green: 0.549, blue: 0.388) // #3D8C63
+    case "green5": return Color(red: 0.125, green: 0.322, blue: 0.227) // #20523A
+    default: return Theme.accent
     }
 }
 
@@ -94,17 +94,7 @@ private struct ProviderRow: View {
     let p: ProviderResult
 
     private var iconTint: Color {
-        if p.error != nil || p.status == "depleted" { return Theme.crit }
-        switch p.id {
-        case "claude": return Color(red: 0.85, green: 0.52, blue: 0.38)
-        case "devin": return Color(red: 0.28, green: 0.72, blue: 0.68)
-        case "augment": return Color(red: 0.26, green: 0.70, blue: 0.78)
-        case "codex": return Color(red: 0.32, green: 0.66, blue: 0.47)
-        case "antigravity": return Color(red: 0.46, green: 0.64, blue: 0.92)
-        case "grok": return Theme.ink
-        case "opencode": return Color(red: 0.64, green: 0.56, blue: 0.86)
-        default: return Theme.sub
-        }
+        (p.error != nil || p.status == "depleted") ? Theme.crit : Theme.sub
     }
 
     var body: some View {
@@ -168,7 +158,7 @@ private struct ProviderRow: View {
                                             }.frame(maxWidth: w, alignment: .leading).clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
                                         } else {
                                             let f = cl > 0 ? max(3, w * (cl / 100)) : 0
-                                            if f > 0 { RoundedRectangle(cornerRadius: 2, style: .continuous).fill(pctColor(cl)).frame(width: min(w, f)) }
+                                            if f > 0 { RoundedRectangle(cornerRadius: 2, style: .continuous).fill(barColor(cl)).frame(width: min(w, f)) }
                                         }
                                     }
                                 }.frame(height: 5)
@@ -200,14 +190,6 @@ private struct ProviderRow: View {
                         }
                     }
                 }.padding(.leading, 22)
-
-                if let sub = p.subline, !sub.isEmpty {
-                    Text(sub)
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
-                        .padding(.leading, 118)
-                }
             }
         }
     }
@@ -219,13 +201,13 @@ private struct PopoverView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
                 Text("AI Usage")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Theme.ink)
                 Spacer()
                 if store.isLoading {
-                    ProgressView().controlSize(.small).scaleEffect(0.7)
+                    ProgressView().controlSize(.small).scaleEffect(0.65).frame(height: 16)
                 } else if let t = store.lastUpdated {
                     Text(Self.tf.string(from: t))
                         .font(.system(size: 11.5, design: .monospaced))
@@ -240,7 +222,8 @@ private struct PopoverView: View {
                 .disabled(store.isLoading)
                 .help("Refresh (⌘R)")
             }
-            .padding(.bottom, 16)
+            .frame(height: 20)
+            .padding(.bottom, 14)
 
             Rectangle().fill(Theme.rule).frame(height: 1)
 
@@ -294,8 +277,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         hv.wantsLayer = true
         hv.layer?.cornerRadius = 12
         hv.layer?.masksToBounds = true
-        hv.layer?.borderWidth = 1
-        hv.layer?.borderColor = NSColor(red: 0.133, green: 0.133, blue: 0.153, alpha: 1).cgColor
+        hv.layer?.borderWidth = 0.5
+        hv.layer?.borderColor = NSColor.white.withAlphaComponent(0.06).cgColor
         hosting = hv
 
         let p = InstantPanel(contentRect: NSRect(x: 0, y: 0, width: 680, height: 480),
