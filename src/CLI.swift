@@ -5,11 +5,11 @@ private func renderPretty(_ payload: UsagePayload, noColor: Bool) {
     func pctCol(_ p: Double) -> String { p >= 85 ? "31" : p >= 65 ? "33" : "32" }
     func segAnsi(_ name: String) -> String {
         switch name {
-        case "blue": return "34"
-        case "purple": return "35"
-        case "orange": return "33"
-        case "teal": return "36"
-        case "pink": return "95"
+        case "green1": return "92"
+        case "green2": return "38;5;114"
+        case "green3": return "38;5;28"
+        case "green4": return "38;5;36"
+        case "green5": return "32"
         default: return "32"
         }
     }

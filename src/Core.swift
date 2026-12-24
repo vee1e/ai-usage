@@ -558,28 +558,24 @@ func grokProductName(_ raw: String) -> String {
 
 func grokProductColor(_ raw: String) -> String {
     switch raw {
-    case "PRODUCT_GROK_CHAT": return "blue"
-    case "PRODUCT_GROK_BUILD": return "purple"
-    case "PRODUCT_GROK_BOT": return "orange"
-    case "PRODUCT_GROK_IMAGINE": return "pink"
-    case "PRODUCT_GROK_VOICE": return "teal"
-    default: return "green"
+    case "PRODUCT_GROK_CHAT": return "green1"
+    case "PRODUCT_GROK_BUILD": return "green2"
+    case "PRODUCT_GROK_BOT": return "green3"
+    case "PRODUCT_GROK_IMAGINE": return "green4"
+    case "PRODUCT_GROK_VOICE": return "green5"
+    default: return "green2"
     }
 }
 
-func grokTagFromSubs(_ subObj: JObj?) -> String? {
-    if let disp = str(obj(obj(subObj, "dominantPlan"), "surfaceNames"), "SURFACE_DISPLAY"), !disp.isEmpty {
-        return disp
+func grokTagFromProfile(_ profObj: JObj?) -> String? {
+    guard let held = obj(profObj, "profile")?["heldPlanSurfaces"] as? [JObj], !held.isEmpty else { return nil }
+    let best = held.max { a, b in
+        let ra = num(obj(obj(a, "limits"), "plan.rank")?["count"]) ?? -1
+        let rb = num(obj(obj(b, "limits"), "plan.rank")?["count"]) ?? -1
+        return ra < rb
     }
-    let subs = (subObj?["subscriptions"] as? [JObj]) ?? []
-    let pick = subs.first(where: { str($0, "status") == "SUBSCRIPTION_STATUS_ACTIVE" }) ?? subs.first
-    guard let pick else { return nil }
-    let tier = str(pick, "tier") ?? "", prod = str(obj(pick, "google"), "productId")
-    if tier.contains("PRO") || prod == "grok.pro" { return "SuperGrok" }
-    guard !tier.isEmpty else { return nil }
-    let cleaned = tier.replacingOccurrences(of: "^SUBSCRIPTION_TIER_", with: "", options: .regularExpression)
-    if cleaned == "SUPER_GROK_LITE" { return "SuperGrok Lite" }
-    return cleaned.split(separator: "_").map { $0.capitalized }.joined(separator: " ")
+    if let disp = str(obj(best, "surfaceNames"), "SURFACE_DISPLAY"), !disp.isEmpty { return disp }
+    return nil
 }
 
 func fetchGrok(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
@@ -587,15 +583,15 @@ func fetchGrok(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
     let ckMap = await ff.get(["grok.com", ".grok.com"], meta: meta)
     var q: [QuotaRow] = [], tag: String? = nil, subline: String? = nil, status = "active", src = "firefox"
     if !ckMap.isEmpty {
-        let ck = cookieHdr(ckMap), h = fnv("v2:" + ck)
+        let ck = cookieHdr(ckMap), h = fnv("v3:" + ck)
         let hdrs = ["Cookie": ck, "Accept": "application/json", "Content-Type": "application/json", "User-Agent": FIREFOX_UA]
         if let c = meta.read({ $0.grokTag }), c.hash == h, Date().timeIntervalSince1970 - c.ts < 86_400 { tag = c.tag }
         let needSub = tag == nil
         async let creditsTask = httpJSON("https://grok.com/rest/grok/credits", headers: hdrs)
-        async let subTask: JObj? = needSub ? await httpJSON("https://grok.com/rest/subscriptions", headers: hdrs).1 as? JObj : nil
-        let ((_, creditsObj), subObj) = await (creditsTask, subTask)
+        async let profTask: JObj? = needSub ? await httpJSON("https://grok.com/rest/plan/profile", headers: hdrs).1 as? JObj : nil
+        let ((_, creditsObj), profObj) = await (creditsTask, profTask)
 
-        if let res = grokTagFromSubs(subObj) {
+        if let res = grokTagFromProfile(profObj) {
             tag = res
             meta.write { $0.grokTag = TagCache(hash: h, tag: res, ts: Date().timeIntervalSince1970) }
         }

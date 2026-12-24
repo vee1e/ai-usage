@@ -72,11 +72,11 @@ private func pctColor(_ p: Double) -> Color { p >= 85 ? .red : p >= 65 ? .orange
 
 private func segColor(_ name: String) -> Color {
     switch name {
-    case "blue": return Color(red: 0.25, green: 0.62, blue: 1.0)
-    case "purple": return Color(red: 0.68, green: 0.45, blue: 0.98)
-    case "orange": return Color(red: 0.98, green: 0.58, blue: 0.18)
-    case "teal": return .teal
-    case "pink": return Color(red: 0.95, green: 0.38, blue: 0.62)
+    case "green1": return Color(red: 0.22, green: 0.80, blue: 0.38)
+    case "green2": return Color(red: 0.50, green: 0.90, blue: 0.45)
+    case "green3": return Color(red: 0.08, green: 0.52, blue: 0.26)
+    case "green4": return Color(red: 0.16, green: 0.68, blue: 0.48)
+    case "green5": return Color(red: 0.36, green: 0.72, blue: 0.30)
     default: return .green
     }
 }
