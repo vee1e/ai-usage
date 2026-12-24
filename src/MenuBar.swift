@@ -225,7 +225,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let p = InstantPanel(contentRect: NSRect(x: 0, y: 0, width: 416, height: 320),
                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true
+        p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true; p.hidesOnDeactivate = false
         p.level = .floating; p.animationBehavior = .none; p.isMovableByWindowBackground = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         p.contentView = ve
@@ -249,6 +249,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) { toggle() }
+
+    func applicationDidHide(_ notification: Notification) { closePanel() }
 
     private func resizePanel(keepTop: Bool) {
         hosting.layoutSubtreeIfNeeded()
