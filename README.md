@@ -92,7 +92,7 @@ All providers run in parallel (`withTaskGroup`) with per-provider timeouts so on
 | `augment` | `~/.local/share/augment/session.json` (`/subscription-info`), optional Firefox `app.augmentcode.com/api/credits`, and mtime-cached `sessions-v2` logs | Subscription status, credit or USD budget bar, today's spend, tokens, top models |
 | `codex` | Firefox `chatgpt.com` cookies (cached JWT from `/api/auth/session` -> `/backend-api/wham/usage`) | Plan tier, 5-hour and weekly Codex/ChatGPT windows, reset times |
 | `antigravity` | T3 Code cache (`~/.local/t3/caches/antigravity.json`) when fresh (<20m), fallback to `agy usage --json` | Gemini and 3P 5-hour and weekly windows, reset times |
-| `grok` | Firefox `grok.com` cookies (`/rest/rate-limits`, cached `/rest/subscriptions`) + unexpired T3 Code weekly cache | Subscription tier, rolling 2-hour query count, weekly quota if cached |
+| `grok` | Firefox `grok.com` cookies (`/rest/grok/credits`, cached `/rest/subscriptions`, fallback `/rest/rate-limits`) + unexpired T3 Code cache | Plan tier, unified weekly/monthly pool, per-product bars (Chat, Build, Grok Bot, etc.), and reset date |
 | `opencode` | `~/.local/share/opencode/auth.json` (`opencode-go` API if active) + direct read-only C SQLite query on `opencode.db` | Go 5-hour/weekly quotas if subscribed, or monthly local cost, tokens, turns, and top models |
 
 ## CLI

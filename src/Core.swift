@@ -526,37 +526,106 @@ func fetchAntigravity() async -> ProviderResult {
 
 // MARK: - 6. Grok
 
+func grokProductName(_ raw: String) -> String {
+    let map = [
+        "PRODUCT_GROK_CHAT": "Chat", "PRODUCT_GROK_BOT": "Grok Bot", "PRODUCT_GROK_BUILD": "Build",
+        "PRODUCT_GROK_IMAGINE": "Imagine", "PRODUCT_GROK_VOICE": "Voice", "PRODUCT_GROK_PLUGINS": "Plugins",
+        "PRODUCT_GROK_APP_BUILDER": "App Builder", "PRODUCT_GROK_TASKS": "Tasks",
+        "PRODUCT_CURSOR": "Cursor", "PRODUCT_BUGBOT": "Bugbot", "PRODUCT_API": "API"
+    ]
+    if let hit = map[raw] { return hit }
+    return raw.replacingOccurrences(of: "^PRODUCT_(GROK_)?", with: "", options: .regularExpression)
+        .split(separator: "_").map { $0.capitalized }.joined(separator: " ")
+}
+
+func grokTagFromSubs(_ subObj: JObj?) -> String? {
+    if let disp = str(obj(obj(subObj, "dominantPlan"), "surfaceNames"), "SURFACE_DISPLAY"), !disp.isEmpty {
+        return disp
+    }
+    let subs = (subObj?["subscriptions"] as? [JObj]) ?? []
+    let pick = subs.first(where: { str($0, "status") == "SUBSCRIPTION_STATUS_ACTIVE" }) ?? subs.first
+    guard let pick else { return nil }
+    let tier = str(pick, "tier") ?? "", prod = str(obj(pick, "google"), "productId")
+    if tier.contains("PRO") || prod == "grok.pro" { return "SuperGrok" }
+    guard !tier.isEmpty else { return nil }
+    let cleaned = tier.replacingOccurrences(of: "^SUBSCRIPTION_TIER_", with: "", options: .regularExpression)
+    if cleaned == "SUPER_GROK_LITE" { return "SuperGrok Lite" }
+    return cleaned.split(separator: "_").map { $0.capitalized }.joined(separator: " ")
+}
+
 func fetchGrok(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
     let t0 = nowMs()
     let ckMap = await ff.get(["grok.com", ".grok.com"], meta: meta)
-    var q: [QuotaRow] = [], tag: String? = nil, src = "firefox"
+    var q: [QuotaRow] = [], tag: String? = nil, subline: String? = nil, status = "active", src = "firefox"
     if !ckMap.isEmpty {
-        let ck = cookieHdr(ckMap), h = fnv(ck)
+        let ck = cookieHdr(ckMap), h = fnv("v2:" + ck)
         let hdrs = ["Cookie": ck, "Accept": "application/json", "Content-Type": "application/json", "User-Agent": FIREFOX_UA]
         if let c = meta.read({ $0.grokTag }), c.hash == h, Date().timeIntervalSince1970 - c.ts < 86_400 { tag = c.tag }
         let needSub = tag == nil
-        async let rlTask = httpJSON("https://grok.com/rest/rate-limits", method: "POST", headers: hdrs, body: "{\"requestKind\":\"DEFAULT\",\"modelName\":\"grok-3\"}")
+        async let creditsTask = httpJSON("https://grok.com/rest/grok/credits", headers: hdrs)
         async let subTask: JObj? = needSub ? await httpJSON("https://grok.com/rest/subscriptions", headers: hdrs).1 as? JObj : nil
-        let ((_, rlObj), subObj) = await (rlTask, subTask)
-        if let rl = rlObj as? JObj, let tot = num(rl["totalQueries"]), tot > 0 {
-            let used = max(0, tot - (num(rl["remainingQueries"]) ?? tot)), hrs = Int(((num(rl["windowSizeSeconds"]) ?? 7200) / 3600).rounded())
-            q.append(QuotaRow(label: "\(hrs)h window", usedPct: used / tot * 100, detail: "\(Int(used)) / \(Int(tot)) queries", reset: "rolling \(hrs)h"))
+        let ((_, creditsObj), subObj) = await (creditsTask, subTask)
+
+        if let res = grokTagFromSubs(subObj) {
+            tag = res
+            meta.write { $0.grokTag = TagCache(hash: h, tag: res, ts: Date().timeIntervalSince1970) }
         }
-        if let first = (subObj?["subscriptions"] as? [JObj])?.first {
-            let tier = str(first, "tier") ?? "", prod = str(obj(first, "google"), "productId")
-            let res = (tier.contains("PRO") || prod == "grok.pro") ? "SuperGrok" : (tier.isEmpty ? nil : tier.replacingOccurrences(of: "^SUBSCRIPTION_TIER_", with: "", options: .regularExpression))
-            if let res { tag = res; meta.write { $0.grokTag = TagCache(hash: h, tag: res, ts: Date().timeIntervalSince1970) } }
+
+        if let cfg = obj(creditsObj, "config"), cfg["isUnifiedBillingUser"] as? Bool != false,
+           let pct = num(cfg["creditUsagePercent"]) {
+            let period = obj(cfg, "currentPeriod")
+            let pType = str(period, "type") ?? ""
+            let lbl = pType.contains("WEEKLY") ? "Weekly" : pType.contains("MONTHLY") ? "Monthly" : "Usage"
+            let resetAt = period?["end"] ?? cfg["billingPeriodEnd"]
+            q.append(pctRow(lbl, pct, resetAt))
+            if pct >= 100 { status = "depleted" }
+
+            let shareLbl = "of \(lbl.lowercased())"
+            var byProd: [String: Double] = [:]
+            for p in (cfg["productUsage"] as? [JObj] ?? []) {
+                if let name = str(p, "product"), let u = num(p["usagePercent"]), u > 0 { byProd[name] = u }
+            }
+            for key in ["PRODUCT_GROK_CHAT", "PRODUCT_GROK_BUILD"] {
+                let u = byProd.removeValue(forKey: key) ?? 0
+                q.append(QuotaRow(label: grokProductName(key), usedPct: u, detail: String(format: "%.0f%% used", u), reset: shareLbl))
+            }
+            for (key, u) in byProd.sorted(by: { $0.value > $1.value }) {
+                q.append(QuotaRow(label: grokProductName(key), usedPct: u, detail: String(format: "%.0f%% used", u), reset: shareLbl))
+            }
+
+            if let cap = num(obj(cfg, "onDemandCap")?["val"]), cap > 0 {
+                let used = num(obj(cfg, "onDemandUsed")?["val"]) ?? 0
+                q.append(QuotaRow(label: "On-demand", usedPct: used / cap * 100, detail: "\(fmtUsd(used / 100)) / \(fmtUsd(cap / 100))", reset: fmtReset(cfg["billingPeriodEnd"])))
+                if used < cap { status = "active" }
+            } else if let add = obj(cfg, "additionalUsageLimit"), str(add, "state") == "STATE_LIMITED",
+                      let lim = num(obj(add, "limit")?["val"]), lim > 0 {
+                let spent = num(obj(add, "spent")?["val"]) ?? 0
+                q.append(QuotaRow(label: "Extra usage", usedPct: spent / lim * 100, detail: "\(fmtUsd(spent / 100)) / \(fmtUsd(lim / 100))", reset: fmtReset(add["resetsAt"])))
+                if add["reached"] as? Bool != true { status = "active" }
+            }
+
+            if let bal = num(obj(cfg, "prepaidBalance")?["val"]), bal > 0 {
+                subline = "\(fmtUsd(bal / 100)) credits"
+                status = "active"
+            }
+        } else {
+            let (_, rlObj) = await httpJSON("https://grok.com/rest/rate-limits", method: "POST", headers: hdrs, body: "{\"requestKind\":\"DEFAULT\",\"modelName\":\"grok-4\"}")
+            if let rl = rlObj as? JObj, let tot = num(rl["totalQueries"]), tot > 0 {
+                let used = max(0, tot - (num(rl["remainingQueries"]) ?? tot)), hrs = Int(((num(rl["windowSizeSeconds"]) ?? 7200) / 3600).rounded())
+                q.append(QuotaRow(label: "\(hrs)h window", usedPct: used / tot * 100, detail: "\(Int(used)) / \(Int(tot)) queries", reset: "rolling \(hrs)h"))
+                if used >= tot { status = "depleted" }
+            }
         }
     }
-    if let j = readJSONFile("\(HOME)/.local/t3/caches/grok.json"), let wins = obj(j, "usageLimits")?["windows"] as? [JObj] {
+    if q.isEmpty, let j = readJSONFile("\(HOME)/.local/t3/caches/grok.json"), let wins = obj(j, "usageLimits")?["windows"] as? [JObj] {
         for w in wins {
             guard let r = str(w, "resetsAt"), let d = parseISO(r), d > Date() else { continue }
             q.append(pctRow(str(w, "label") ?? "Weekly", num(w["usedPercent"]) ?? 0, r))
-            src = q.count > 1 ? "firefox+t3" : "t3-cache"
+            src = "t3-cache"
         }
     }
-    guard !q.isEmpty else { return errRes("grok", "Grok", t0, "No active Grok rate-limit data found", tag: tag) }
-    return ProviderResult(id: "grok", name: "Grok", tag: tag, status: "active", quotas: q, source: src, ms: elapsed(t0))
+    guard !q.isEmpty else { return errRes("grok", "Grok", t0, "No active Grok usage data found", tag: tag) }
+    return ProviderResult(id: "grok", name: "Grok", tag: tag, status: status, quotas: q, subline: subline, source: src, ms: elapsed(t0))
 }
 
 // MARK: - 7. OpenCode
