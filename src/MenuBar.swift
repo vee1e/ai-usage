@@ -64,16 +64,20 @@ private final class UsageStore: ObservableObject {
     }
 }
 
-private func pctColor(_ p: Double) -> Color { p >= 85 ? .red : p >= 65 ? .orange : .green }
+private func pctColor(_ p: Double) -> Color {
+    if p >= 85 { return Color(red: 0.96, green: 0.30, blue: 0.34) }
+    if p >= 65 { return Color(red: 0.96, green: 0.65, blue: 0.14) }
+    return Color(red: 0.16, green: 0.82, blue: 0.44)
+}
 
 private func segColor(_ name: String) -> Color {
     switch name {
-    case "green1": return Color(red: 0.22, green: 0.80, blue: 0.38)
-    case "green2": return Color(red: 0.50, green: 0.90, blue: 0.45)
-    case "green3": return Color(red: 0.08, green: 0.52, blue: 0.26)
-    case "green4": return Color(red: 0.16, green: 0.68, blue: 0.48)
-    case "green5": return Color(red: 0.36, green: 0.72, blue: 0.30)
-    default: return .green
+    case "green1": return Color(red: 0.18, green: 0.84, blue: 0.45)
+    case "green2": return Color(red: 0.46, green: 0.92, blue: 0.56)
+    case "green3": return Color(red: 0.08, green: 0.52, blue: 0.28)
+    case "green4": return Color(red: 0.12, green: 0.70, blue: 0.50)
+    case "green5": return Color(red: 0.34, green: 0.74, blue: 0.32)
+    default: return Color(red: 0.18, green: 0.84, blue: 0.45)
     }
 }
 
@@ -96,47 +100,47 @@ private struct PopoverView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("AI Usage").font(.system(size: 13.5, weight: .semibold))
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text("AI Usage").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Color.white.opacity(0.95))
                 Spacer()
-                if store.isLoading { ProgressView().controlSize(.small).scaleEffect(0.75) }
-                else if let t = store.lastUpdated { Text("Updated \(Self.tf.string(from: t))").font(.system(size: 10.5)).foregroundStyle(.secondary) }
-                Button { store.refresh() } label: { Image(systemName: "arrow.clockwise").font(.system(size: 11, weight: .medium)) }
-                    .buttonStyle(.borderless).disabled(store.isLoading).help("Refresh now")
+                if store.isLoading { ProgressView().controlSize(.small).scaleEffect(0.7) }
+                else if let t = store.lastUpdated { Text("Updated \(Self.tf.string(from: t))").font(.system(size: 10.5)).foregroundStyle(Color.white.opacity(0.38)) }
+                Button { store.refresh() } label: { Image(systemName: "arrow.clockwise").font(.system(size: 11, weight: .medium)).foregroundStyle(Color.white.opacity(0.55)) }
+                    .buttonStyle(.borderless).disabled(store.isLoading).help("Refresh (⌘R)")
             }
-            Divider()
+            Rectangle().fill(Color.white.opacity(0.07)).frame(height: 1)
             if store.providers.isEmpty {
-                HStack { Spacer(); ProgressView("Loading usage...").controlSize(.small); Spacer() }.padding(.vertical, 16)
+                HStack { Spacer(); ProgressView("Loading usage...").controlSize(.small); Spacer() }.padding(.vertical, 18)
             } else {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 9) {
                     ForEach(Array(store.providers.enumerated()), id: \.element.id) { idx, p in
                         let col = accent(p)
                         let hdrReset = (p.quotas.count == 1 && !p.quotas[0].detail.hasSuffix("% used")) ? p.quotas[0].reset : nil
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 7) {
                                 if let img = ProviderIcons.image(p.id) {
                                     Image(nsImage: img).renderingMode(.template).resizable().aspectRatio(contentMode: .fit).frame(width: 14, height: 14).foregroundStyle(col)
                                 } else { Circle().fill(col).frame(width: 7, height: 7) }
-                                Text(p.name).font(.system(size: 12.5, weight: .semibold))
-                                if let tag = p.tag, !tag.isEmpty { Text(tag).font(.system(size: 10.5)).foregroundStyle(.secondary) }
-                                if p.status == "depleted" { Text("depleted").font(.system(size: 10, weight: .medium)).foregroundStyle(.red) }
-                                else if p.id == "augment", p.status == "active" { Text("active").font(.system(size: 10, weight: .medium)).foregroundStyle(.green) }
+                                Text(p.name).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Color.white.opacity(0.92))
+                                if let tag = p.tag, !tag.isEmpty { Text(tag).font(.system(size: 10.5)).foregroundStyle(Color.white.opacity(0.42)) }
+                                if p.status == "depleted" { Text("depleted").font(.system(size: 10, weight: .medium)).foregroundStyle(Color(red: 0.96, green: 0.30, blue: 0.34)) }
+                                else if p.id == "augment", p.status == "active" { Text("active").font(.system(size: 10, weight: .medium)).foregroundStyle(Color(red: 0.16, green: 0.82, blue: 0.44)) }
                                 Spacer()
-                                if let r = hdrReset { Text(r).font(.system(size: 10.5)).foregroundStyle(.secondary) }
+                                if let r = hdrReset { Text(r).font(.system(size: 10.5)).foregroundStyle(Color.white.opacity(0.38)) }
                             }
                             if let err = p.error {
-                                Text(err).font(.system(size: 11)).foregroundStyle(.red).lineLimit(2).fixedSize(horizontal: false, vertical: true).padding(.leading, 20)
+                                Text(err).font(.system(size: 11)).foregroundStyle(Color(red: 0.96, green: 0.30, blue: 0.34)).lineLimit(2).fixedSize(horizontal: false, vertical: true).padding(.leading, 21)
                             } else {
                                 ForEach(p.quotas) { q in
                                     let pctOnly = q.detail.hasSuffix("% used"), cl = min(max(q.usedPct, 0), 100)
-                                    VStack(alignment: .leading, spacing: 3) {
+                                    VStack(alignment: .leading, spacing: 4) {
                                         HStack(spacing: 8) {
-                                            Text(q.label).font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 68, alignment: .leading).lineLimit(1)
+                                            Text(q.label).font(.system(size: 11)).foregroundStyle(Color.white.opacity(0.50)).frame(width: 68, alignment: .leading).lineLimit(1)
                                             GeometryReader { g in
                                                 let w = g.size.width
                                                 ZStack(alignment: .leading) {
-                                                    Capsule().fill(Color.primary.opacity(0.11))
+                                                    Capsule().fill(Color.white.opacity(0.08))
                                                     if let segs = q.segments, !segs.isEmpty {
                                                         HStack(spacing: 1) {
                                                             ForEach(segs) { s in
@@ -149,11 +153,11 @@ private struct PopoverView: View {
                                                         if f > 0 { Capsule().fill(pctColor(cl)).frame(width: min(w, f)) }
                                                     }
                                                 }
-                                            }.frame(height: 5).frame(minWidth: 96)
-                                            Text(String(format: "%.1f%%", q.usedPct)).font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(pctColor(q.usedPct)).frame(width: 42, alignment: .trailing)
+                                            }.frame(height: 6).frame(minWidth: 100)
+                                            Text(String(format: "%.1f%%", q.usedPct)).font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(pctColor(q.usedPct)).frame(width: 44, alignment: .trailing)
                                             Text(pctOnly ? (q.reset ?? "") : q.detail)
                                                 .font(.system(size: 10.5, design: pctOnly ? .default : .monospaced))
-                                                .foregroundStyle(pctOnly ? Color.secondary : Color.primary.opacity(0.85))
+                                                .foregroundStyle(pctOnly ? Color.white.opacity(0.42) : Color.white.opacity(0.78))
                                                 .frame(width: 126, alignment: .trailing).lineLimit(1)
                                         }
                                         if let segs = q.segments, !segs.isEmpty {
@@ -161,28 +165,33 @@ private struct PopoverView: View {
                                                 ForEach(segs) { s in
                                                     HStack(spacing: 4) {
                                                         Circle().fill(segColor(s.color)).frame(width: 6, height: 6)
-                                                        Text("\(s.label) \(Int(s.pct.rounded()))%").font(.system(size: 10)).foregroundStyle(.secondary)
+                                                        Text("\(s.label) \(Int(s.pct.rounded()))%").font(.system(size: 10)).foregroundStyle(Color.white.opacity(0.45))
                                                     }
                                                 }
                                             }
                                         }
-                                    }.padding(.leading, 20)
+                                    }.padding(.leading, 21)
                                 }
-                                if let s = p.summary, !s.isEmpty { Text(s).font(.system(size: 11)).foregroundStyle(.primary.opacity(0.85)).fixedSize(horizontal: false, vertical: true).padding(.leading, 20) }
-                                if let sub = p.subline, !sub.isEmpty { Text(sub).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true).padding(.leading, 20) }
+                                if let s = p.summary, !s.isEmpty { Text(s).font(.system(size: 11)).foregroundStyle(Color.white.opacity(0.48)).fixedSize(horizontal: false, vertical: true).padding(.leading, 21) }
+                                if let sub = p.subline, !sub.isEmpty { Text(sub).font(.system(size: 10)).foregroundStyle(Color.white.opacity(0.38)).lineLimit(2).fixedSize(horizontal: false, vertical: true).padding(.leading, 21) }
                             }
                         }
-                        if idx < store.providers.count - 1 { Divider().opacity(0.4) }
+                        if idx < store.providers.count - 1 { Rectangle().fill(Color.white.opacity(0.06)).frame(height: 1) }
                     }
                 }
             }
-            Divider()
-            HStack {
-                Text(store.elapsedMs.map { "\($0)ms · every 5m" } ?? "Refreshes every 5m").font(.system(size: 10)).foregroundStyle(.tertiary)
+            Rectangle().fill(Color.white.opacity(0.07)).frame(height: 1)
+            HStack(spacing: 8) {
+                Text(store.elapsedMs.map { "\($0)ms · 5m" } ?? "5m sync").font(.system(size: 10, design: .monospaced)).foregroundStyle(Color.white.opacity(0.30))
                 Spacer()
-                Button("Quit") { NSApp.terminate(nil) }.buttonStyle(.borderless).font(.system(size: 11)).foregroundStyle(.secondary)
+                Text("esc close · ⌘R refresh").font(.system(size: 10)).foregroundStyle(Color.white.opacity(0.28))
+                Button("Quit") { NSApp.terminate(nil) }.buttonStyle(.borderless).font(.system(size: 10.5)).foregroundStyle(Color.white.opacity(0.45))
             }
-        }.padding(.horizontal, 14).padding(.vertical, 12).frame(width: 416)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 15)
+        .frame(width: 432)
+        .background(Color(red: 0.045, green: 0.045, blue: 0.052).opacity(0.92))
     }
 }
 
@@ -214,17 +223,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         hosting = hv
 
         let ve = NSVisualEffectView()
-        ve.material = .popover; ve.blendingMode = .behindWindow; ve.state = .active
-        ve.wantsLayer = true; ve.layer?.cornerRadius = 14; ve.layer?.masksToBounds = true
-        ve.layer?.borderWidth = 0.5; ve.layer?.borderColor = NSColor.separatorColor.cgColor
+        ve.material = .hudWindow; ve.blendingMode = .behindWindow; ve.state = .active
+        ve.wantsLayer = true; ve.layer?.cornerRadius = 16; ve.layer?.masksToBounds = true
+        ve.layer?.borderWidth = 1; ve.layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
         ve.addSubview(hv)
         NSLayoutConstraint.activate([
             hv.topAnchor.constraint(equalTo: ve.topAnchor), hv.bottomAnchor.constraint(equalTo: ve.bottomAnchor),
             hv.leadingAnchor.constraint(equalTo: ve.leadingAnchor), hv.trailingAnchor.constraint(equalTo: ve.trailingAnchor),
         ])
 
-        let p = InstantPanel(contentRect: NSRect(x: 0, y: 0, width: 416, height: 320),
+        let p = InstantPanel(contentRect: NSRect(x: 0, y: 0, width: 432, height: 340),
                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.appearance = NSAppearance(named: .darkAqua)
         p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true; p.hidesOnDeactivate = false
         p.level = .floating; p.animationBehavior = .none; p.isMovableByWindowBackground = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
@@ -254,7 +264,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func resizePanel(keepTop: Bool) {
         hosting.layoutSubtreeIfNeeded()
-        let size = NSSize(width: 416, height: max(120, hosting.fittingSize.height))
+        let size = NSSize(width: 432, height: max(120, hosting.fittingSize.height))
         if keepTop && panel.isVisible {
             let old = panel.frame
             panel.setFrame(NSRect(x: old.origin.x, y: old.maxY - size.height, width: size.width, height: size.height), display: true)
