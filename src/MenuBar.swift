@@ -70,6 +70,17 @@ private final class UsageStore: ObservableObject {
 
 private func pctColor(_ p: Double) -> Color { p >= 85 ? .red : p >= 65 ? .orange : .green }
 
+private func segColor(_ name: String) -> Color {
+    switch name {
+    case "blue": return Color(red: 0.25, green: 0.62, blue: 1.0)
+    case "purple": return Color(red: 0.68, green: 0.45, blue: 0.98)
+    case "orange": return Color(red: 0.98, green: 0.58, blue: 0.18)
+    case "teal": return .teal
+    case "pink": return Color(red: 0.95, green: 0.38, blue: 0.62)
+    default: return .green
+    }
+}
+
 private struct PopoverView: View {
     @ObservedObject var store: UsageStore
     private static let tf: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm"; return f }()
@@ -123,20 +134,42 @@ private struct PopoverView: View {
                             } else {
                                 ForEach(p.quotas) { q in
                                     let pctOnly = q.detail.hasSuffix("% used"), cl = min(max(q.usedPct, 0), 100)
-                                    HStack(spacing: 8) {
-                                        Text(q.label).font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 68, alignment: .leading).lineLimit(1)
-                                        GeometryReader { g in
-                                            let w = g.size.width, f = cl > 0 ? max(3, w * (cl / 100)) : 0
-                                            ZStack(alignment: .leading) {
-                                                Capsule().fill(Color.primary.opacity(0.11))
-                                                if f > 0 { Capsule().fill(pctColor(cl)).frame(width: min(w, f)) }
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 8) {
+                                            Text(q.label).font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 68, alignment: .leading).lineLimit(1)
+                                            GeometryReader { g in
+                                                let w = g.size.width
+                                                ZStack(alignment: .leading) {
+                                                    Capsule().fill(Color.primary.opacity(0.11))
+                                                    if let segs = q.segments, !segs.isEmpty {
+                                                        HStack(spacing: 1) {
+                                                            ForEach(segs) { s in
+                                                                let sw = max(3, w * (min(max(s.pct, 0), 100) / 100))
+                                                                Rectangle().fill(segColor(s.color)).frame(width: sw)
+                                                            }
+                                                        }.frame(maxWidth: w, alignment: .leading).clipShape(Capsule())
+                                                    } else {
+                                                        let f = cl > 0 ? max(3, w * (cl / 100)) : 0
+                                                        if f > 0 { Capsule().fill(pctColor(cl)).frame(width: min(w, f)) }
+                                                    }
+                                                }
+                                            }.frame(height: 5).frame(minWidth: 96)
+                                            Text(String(format: "%.1f%%", q.usedPct)).font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(pctColor(q.usedPct)).frame(width: 42, alignment: .trailing)
+                                            Text(pctOnly ? (q.reset ?? "") : q.detail)
+                                                .font(.system(size: 10.5, design: pctOnly ? .default : .monospaced))
+                                                .foregroundStyle(pctOnly ? Color.secondary : Color.primary.opacity(0.85))
+                                                .frame(width: 126, alignment: .trailing).lineLimit(1)
+                                        }
+                                        if let segs = q.segments, !segs.isEmpty {
+                                            HStack(spacing: 10) {
+                                                ForEach(segs) { s in
+                                                    HStack(spacing: 4) {
+                                                        Circle().fill(segColor(s.color)).frame(width: 6, height: 6)
+                                                        Text("\(s.label) \(Int(s.pct.rounded()))%").font(.system(size: 10)).foregroundStyle(.secondary)
+                                                    }
+                                                }
                                             }
-                                        }.frame(height: 5).frame(minWidth: 96)
-                                        Text(String(format: "%.1f%%", q.usedPct)).font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(pctColor(q.usedPct)).frame(width: 42, alignment: .trailing)
-                                        Text(pctOnly ? (q.reset ?? "") : q.detail)
-                                            .font(.system(size: 10.5, design: pctOnly ? .default : .monospaced))
-                                            .foregroundStyle(pctOnly ? Color.secondary : Color.primary.opacity(0.85))
-                                            .frame(width: 126, alignment: .trailing).lineLimit(1)
+                                        }
                                     }.padding(.leading, 20)
                                 }
                                 if let s = p.summary, !s.isEmpty { Text(s).font(.system(size: 11)).foregroundStyle(.primary.opacity(0.85)).fixedSize(horizontal: false, vertical: true).padding(.leading, 20) }

@@ -3,11 +3,19 @@ import SQLite3
 
 typealias JObj = [String: Any]
 
+struct QuotaSegment: Codable, Identifiable {
+    let label: String
+    let pct: Double
+    let color: String
+    var id: String { "\(label)-\(color)" }
+}
+
 struct QuotaRow: Codable, Identifiable {
     let label: String
     let usedPct: Double
     let detail: String
     let reset: String?
+    var segments: [QuotaSegment]? = nil
     var id: String { "\(label)-\(detail)" }
 }
 
@@ -222,8 +230,8 @@ func cookieHdr(_ m: [String: String]) -> String { m.keys.sorted().map { "\($0)=\
 func errRes(_ id: String, _ name: String, _ t0: Double, _ msg: String, tag: String? = nil) -> ProviderResult {
     ProviderResult(id: id, name: name, tag: tag, ms: elapsed(t0), error: msg)
 }
-func pctRow(_ lbl: String, _ pct: Double, _ reset: Any? = nil, dec: Int = 0) -> QuotaRow {
-    QuotaRow(label: lbl, usedPct: pct, detail: String(format: "%.\(dec)f%% used", pct), reset: fmtReset(reset))
+func pctRow(_ lbl: String, _ pct: Double, _ reset: Any? = nil, dec: Int = 0, segments: [QuotaSegment]? = nil) -> QuotaRow {
+    QuotaRow(label: lbl, usedPct: pct, detail: String(format: "%.\(dec)f%% used", pct), reset: fmtReset(reset), segments: segments)
 }
 
 // MARK: - Firefox Cookie Loader (Single Cached Read Per Run)
@@ -499,7 +507,11 @@ func fetchCodex(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
 // MARK: - 5. Antigravity
 
 func shortAg(_ id: String, _ fb: String) -> String {
-    ["gemini-5h": "Gemini 5h", "gemini-weekly": "Gemini 7d", "3p-5h": "3P 5h", "3p-weekly": "3P 7d"][id] ?? fb
+    ["gemini-5h": "Gemini 5h", "gemini-weekly": "Gemini 7d"][id] ?? fb
+}
+
+func isThirdPartyAg(_ id: String, _ label: String) -> Bool {
+    id.hasPrefix("3p-") || label.localizedCaseInsensitiveContains("claude") || label.localizedCaseInsensitiveContains("gpt") || label.hasPrefix("3P")
 }
 
 func fetchAntigravity() async -> ProviderResult {
@@ -507,7 +519,11 @@ func fetchAntigravity() async -> ProviderResult {
     if let j = readJSONFile("\(HOME)/.local/t3/caches/antigravity.json"),
        let ul = obj(j, "usageLimits"), let wins = ul["windows"] as? [JObj], !wins.isEmpty,
        let checked = (str(ul, "checkedAt") ?? str(j, "checkedAt")).flatMap(parseISO), Date().timeIntervalSince(checked) < 1200 {
-        let q = wins.map { pctRow(shortAg(str($0, "id") ?? "", str($0, "label") ?? "Quota"), num($0["usedPercent"]) ?? 0, $0["resetsAt"], dec: 1) }
+        let q = wins.compactMap { w -> QuotaRow? in
+            let id = str(w, "id") ?? "", lbl = str(w, "label") ?? "Quota"
+            guard !isThirdPartyAg(id, lbl) else { return nil }
+            return pctRow(shortAg(id, lbl), num(w["usedPercent"]) ?? 0, w["resetsAt"], dec: 1)
+        }
         return ProviderResult(id: "antigravity", name: "Antigravity", tag: str(obj(j, "auth"), "label") ?? "Google", status: "active", quotas: q, source: "t3-cache", ms: elapsed(t0))
     }
     let agy = FileManager.default.fileExists(atPath: "\(HOME)/.local/bin/agy") ? "\(HOME)/.local/bin/agy" : "/usr/bin/env"
@@ -518,7 +534,9 @@ func fetchAntigravity() async -> ProviderResult {
     var q: [QuotaRow] = []
     for g in (obj(obj(j, "command"), "data")?["groups"] as? [JObj] ?? []) {
         for b in (g["buckets"] as? [JObj] ?? []) {
-            q.append(pctRow(shortAg(str(b, "id") ?? "", str(b, "name") ?? "Quota"), max(0, min(100, (1 - (num(b["remaining_fraction"]) ?? 1)) * 100)), b["reset_time"], dec: 1))
+            let id = str(b, "id") ?? "", name = str(b, "name") ?? "Quota"
+            guard !isThirdPartyAg(id, name) else { continue }
+            q.append(pctRow(shortAg(id, name), max(0, min(100, (1 - (num(b["remaining_fraction"]) ?? 1)) * 100)), b["reset_time"], dec: 1))
         }
     }
     return ProviderResult(id: "antigravity", name: "Antigravity", tag: "Google", status: "active", quotas: q, source: "agy-cli", ms: elapsed(t0))
@@ -536,6 +554,17 @@ func grokProductName(_ raw: String) -> String {
     if let hit = map[raw] { return hit }
     return raw.replacingOccurrences(of: "^PRODUCT_(GROK_)?", with: "", options: .regularExpression)
         .split(separator: "_").map { $0.capitalized }.joined(separator: " ")
+}
+
+func grokProductColor(_ raw: String) -> String {
+    switch raw {
+    case "PRODUCT_GROK_CHAT": return "blue"
+    case "PRODUCT_GROK_BUILD": return "purple"
+    case "PRODUCT_GROK_BOT": return "orange"
+    case "PRODUCT_GROK_IMAGINE": return "pink"
+    case "PRODUCT_GROK_VOICE": return "teal"
+    default: return "green"
+    }
 }
 
 func grokTagFromSubs(_ subObj: JObj?) -> String? {
@@ -577,21 +606,14 @@ func fetchGrok(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
             let pType = str(period, "type") ?? ""
             let lbl = pType.contains("WEEKLY") ? "Weekly" : pType.contains("MONTHLY") ? "Monthly" : "Usage"
             let resetAt = period?["end"] ?? cfg["billingPeriodEnd"]
-            q.append(pctRow(lbl, pct, resetAt))
-            if pct >= 100 { status = "depleted" }
 
-            let shareLbl = "of \(lbl.lowercased())"
-            var byProd: [String: Double] = [:]
-            for p in (cfg["productUsage"] as? [JObj] ?? []) {
-                if let name = str(p, "product"), let u = num(p["usagePercent"]), u > 0 { byProd[name] = u }
-            }
-            for key in ["PRODUCT_GROK_CHAT", "PRODUCT_GROK_BUILD"] {
-                let u = byProd.removeValue(forKey: key) ?? 0
-                q.append(QuotaRow(label: grokProductName(key), usedPct: u, detail: String(format: "%.0f%% used", u), reset: shareLbl))
-            }
-            for (key, u) in byProd.sorted(by: { $0.value > $1.value }) {
-                q.append(QuotaRow(label: grokProductName(key), usedPct: u, detail: String(format: "%.0f%% used", u), reset: shareLbl))
-            }
+            let segs = (cfg["productUsage"] as? [JObj] ?? []).compactMap { p -> QuotaSegment? in
+                guard let name = str(p, "product"), let u = num(p["usagePercent"]), u > 0 else { return nil }
+                return QuotaSegment(label: grokProductName(name), pct: u, color: grokProductColor(name))
+            }.sorted { $0.pct > $1.pct }
+
+            q.append(pctRow(lbl, pct, resetAt, segments: segs.isEmpty ? nil : segs))
+            if pct >= 100 { status = "depleted" }
 
             if let cap = num(obj(cfg, "onDemandCap")?["val"]), cap > 0 {
                 let used = num(obj(cfg, "onDemandUsed")?["val"]) ?? 0
@@ -632,48 +654,27 @@ func fetchGrok(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
 
 func fetchOpenCode(meta: MetaBox) async -> ProviderResult {
     let t0 = nowMs()
-    let dbPath = "\(HOME)/.local/share/opencode/opencode.db"
-    async let goTask: JObj? = {
-        guard let key = str(obj(readJSONFile("\(HOME)/.local/share/opencode/auth.json"), "opencode-go"), "key"), !key.isEmpty else { return nil }
-        let nk = "oc-go:\(fnv(key))"
-        if let ts = meta.read({ $0.neg[nk] }), Date().timeIntervalSince1970 - ts < 3600 { return nil }
-        let (code, res) = await httpJSON("https://opencode.ai/zen/go/v1/usage", headers: ["Authorization": "Bearer \(key)", "Accept": "application/json", "User-Agent": "ai-usage/2.0"], timeout: 3)
-        if [401, 403, 404].contains(code) { meta.write { $0.neg[nk] = Date().timeIntervalSince1970 } }
-        return res as? JObj
-    }()
-
-    let local: OpenCodeAgg? = {
-        guard let sig = fileSig(dbPath, wal: true) else { return nil }
-        let cal = Calendar.current, now = Date(), dc = cal.dateComponents([.year, .month, .day], from: now)
-        let dKey = "\(dc.year!)-\(dc.month!)-\(dc.day!)"
-        if let hit = meta.read({ $0.opencode }), hit.sig == sig, hit.dayKey == dKey { return hit }
-        let mStart = Int64(cal.date(from: cal.dateComponents([.year, .month], from: now))!.timeIntervalSince1970 * 1000)
-        let tStart = Int64(cal.startOfDay(for: now).timeIntervalSince1970 * 1000)
-        let tokSql = "COALESCE(CAST(json_extract(data,'$.tokens.input') AS REAL),0)+COALESCE(CAST(json_extract(data,'$.tokens.output') AS REAL),0)+COALESCE(CAST(json_extract(data,'$.tokens.reasoning') AS REAL),0)+COALESCE(CAST(json_extract(data,'$.tokens.cache.read') AS REAL),0)+COALESCE(CAST(json_extract(data,'$.tokens.cache.write') AS REAL),0)"
-        var turns = 0, mUsd = 0.0, tUsd = 0.0, mTok = 0.0, models: [String] = []
-        guard sqliteQuery(dbPath, "SELECT COUNT(*),COALESCE(SUM(CAST(json_extract(data,'$.cost') AS REAL)),0),COALESCE(SUM(CASE WHEN time_created>=?2 THEN CAST(json_extract(data,'$.cost') AS REAL) ELSE 0 END),0),COALESCE(SUM(\(tokSql)),0) FROM message WHERE time_created>=?1 AND json_extract(data,'$.role')='assistant'",
-                          copyIfLocked: true, bind: { s in sqlite3_bind_int64(s, 1, mStart); sqlite3_bind_int64(s, 2, tStart) }, row: { s in
-            turns = Int(sqlite3_column_int64(s, 0)); mUsd = sqlite3_column_double(s, 1); tUsd = sqlite3_column_double(s, 2); mTok = sqlite3_column_double(s, 3)
-        }) else { return nil }
-        _ = sqliteQuery(dbPath, "SELECT COALESCE(json_extract(data,'$.modelID'),'unknown') AS m,SUM(\(tokSql)) AS t FROM message WHERE time_created>=?1 AND json_extract(data,'$.role')='assistant' GROUP BY m HAVING t>0 ORDER BY t DESC LIMIT 2",
-                        copyIfLocked: true, bind: { s in sqlite3_bind_int64(s, 1, mStart) }, row: { s in
-            models.append("\(colStr(s, 0)) (\(fmtTokens(sqlite3_column_double(s, 1))))")
-        })
-        let agg = OpenCodeAgg(sig: sig, dayKey: dKey, turns: turns, monthUsd: mUsd, todayUsd: tUsd, monthTokens: mTok, topModels: models)
-        meta.write { $0.opencode = agg }
-        return agg
-    }()
-
-    let go = await goTask
+    guard let key = str(obj(readJSONFile("\(HOME)/.local/share/opencode/auth.json"), "opencode-go"), "key"), !key.isEmpty else {
+        return ProviderResult(id: "opencode", name: "OpenCode", tag: "Go", status: "ended", quotas: [], summary: "No active subscription", source: "opencode-go", ms: elapsed(t0))
+    }
+    let nk = "oc-go-ended:\(fnv(key))"
+    if let ts = meta.read({ $0.neg[nk] }), Date().timeIntervalSince1970 - ts < 3600 {
+        return ProviderResult(id: "opencode", name: "OpenCode", tag: "Go", status: "ended", quotas: [], summary: "Subscription ended", source: "opencode-go", ms: elapsed(t0))
+    }
+    let (code, res) = await httpJSON("https://opencode.ai/zen/go/v1/usage", headers: ["Authorization": "Bearer \(key)", "Accept": "application/json", "User-Agent": "ai-usage/2.0"], timeout: 3)
+    if code == 403 {
+        meta.write { $0.neg[nk] = Date().timeIntervalSince1970 }
+        return ProviderResult(id: "opencode", name: "OpenCode", tag: "Go", status: "ended", quotas: [], summary: "Subscription ended", source: "opencode-go", ms: elapsed(t0))
+    }
+    guard let go = res as? JObj else {
+        return errRes("opencode", "OpenCode", t0, code == 0 ? "Could not reach OpenCode API" : "HTTP \(code) from OpenCode API", tag: "Go")
+    }
     var q: [QuotaRow] = []
     for (lbl, k) in [("5h window", "fiveHour"), ("Weekly", "weekly")] {
         if let w = obj(go, k), let pct = num(w["usedPercent"]) { q.append(pctRow(lbl, pct, w["resetsAt"])) }
     }
-    if local == nil && q.isEmpty { return errRes("opencode", "OpenCode", t0, "No OpenCode database or subscription data found") }
-    return ProviderResult(id: "opencode", name: "OpenCode", tag: q.isEmpty ? "Local" : "Go", status: "active", quotas: q,
-                          summary: (local != nil && q.isEmpty) ? "\(fmtUsd(local!.monthUsd)) this month  ·  \(fmtTokens(local!.monthTokens)) tokens  ·  \(local!.turns) turns" : nil,
-                          subline: local.flatMap { $0.topModels.isEmpty ? nil : $0.topModels.joined(separator: "  ·  ") },
-                          source: q.isEmpty ? "local-db" : "opencode-go", ms: elapsed(t0))
+    return ProviderResult(id: "opencode", name: "OpenCode", tag: "Go", status: "active", quotas: q,
+                          summary: q.isEmpty ? "No active quota windows" : nil, source: "opencode-go", ms: elapsed(t0))
 }
 
 // MARK: - Orchestrator

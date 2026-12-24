@@ -3,7 +3,25 @@ import Foundation
 private func renderPretty(_ payload: UsagePayload, noColor: Bool) {
     func c(_ code: String, _ s: String) -> String { noColor ? s : "\u{1B}[\(code)m\(s)\u{1B}[0m" }
     func pctCol(_ p: Double) -> String { p >= 85 ? "31" : p >= 65 ? "33" : "32" }
-    func bar(_ p: Double, width: Int = 20) -> String {
+    func segAnsi(_ name: String) -> String {
+        switch name {
+        case "blue": return "34"
+        case "purple": return "35"
+        case "orange": return "33"
+        case "teal": return "36"
+        case "pink": return "95"
+        default: return "32"
+        }
+    }
+    func bar(_ p: Double, _ segs: [QuotaSegment]? = nil, width: Int = 20) -> String {
+        if let segs, !segs.isEmpty {
+            var out = "", used = 0
+            for s in segs {
+                let n = min(width - used, max(s.pct > 0 ? 1 : 0, Int(((min(max(s.pct, 0), 100) / 100) * Double(width)).rounded())))
+                if n > 0 { out += c(segAnsi(s.color), String(repeating: "━", count: n)); used += n }
+            }
+            return out + c("90", String(repeating: "─", count: max(0, width - used)))
+        }
         let cl = min(max(p, 0), 100), filled = Int(((cl / 100) * Double(width)).rounded())
         if filled == 0 && cl > 0 { return c(pctCol(cl), "╸") + c("90", String(repeating: "─", count: width - 1)) }
         return c(pctCol(cl), String(repeating: "━", count: filled)) + c("90", String(repeating: "─", count: width - filled))
@@ -29,7 +47,11 @@ private func renderPretty(_ payload: UsagePayload, noColor: Bool) {
                 let pct = c(pctCol(q.usedPct), padL(String(format: "%.1f%%", q.usedPct), 6))
                 let det = q.reset != nil ? padR(q.detail, detailW) : q.detail
                 let rst = q.reset.map { "  \(c("2", $0))" } ?? ""
-                lines.append("  \(c("2", padR(q.label, labelW)))  \(bar(q.usedPct))  \(pct)  \(det)\(rst)")
+                lines.append("  \(c("2", padR(q.label, labelW)))  \(bar(q.usedPct, q.segments))  \(pct)  \(det)\(rst)")
+                if let segs = q.segments, !segs.isEmpty {
+                    let leg = segs.map { "\(c(segAnsi($0.color), "●")) \(c("2", "\($0.label) \(Int($0.pct.rounded()))%"))" }.joined(separator: "  ")
+                    lines.append("  \(leg)")
+                }
             }
             if let s = r.summary { lines.append("  \(s)") }
             if let sub = r.subline { lines.append("  \(c("2", sub))") }
