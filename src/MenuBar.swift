@@ -39,9 +39,10 @@ private final class UsageStore: ObservableObject {
         }
         refresh()
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 120, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
+        timer?.tolerance = 30
     }
 
     func refreshIfStale(_ maxAge: TimeInterval = 90) {
@@ -177,7 +178,7 @@ private struct PopoverView: View {
             }
             Divider()
             HStack {
-                Text(store.elapsedMs.map { "\($0)ms · every 2m" } ?? "Refreshes every 2m").font(.system(size: 10)).foregroundStyle(.tertiary)
+                Text(store.elapsedMs.map { "\($0)ms · every 5m" } ?? "Refreshes every 5m").font(.system(size: 10)).foregroundStyle(.tertiary)
                 Spacer()
                 Button("Quit") { NSApp.terminate(nil) }.buttonStyle(.borderless).font(.system(size: 11)).foregroundStyle(.secondary)
             }
@@ -203,7 +204,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         activity = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            options: .userInitiatedAllowingIdleSystemSleep,
             reason: "Instant AI Usage HUD"
         )
         ProviderIcons.warmUp()
