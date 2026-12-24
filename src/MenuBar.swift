@@ -19,11 +19,6 @@ private enum ProviderIcons {
         img.isTemplate = true; cache[id] = img; return img
     }
     static func warmUp() { for id in b64.keys { _ = image(id) } }
-    static func barIcon(hasError: Bool) -> NSImage? {
-        let cfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
-        let img = NSImage(systemSymbolName: hasError ? "exclamationmark.triangle" : "chart.bar.fill", accessibilityDescription: "AI Usage")?.withSymbolConfiguration(cfg)
-        img?.isTemplate = true; return img
-    }
 }
 
 @MainActor
@@ -32,7 +27,6 @@ private final class UsageStore: ObservableObject {
     @Published var elapsedMs: Int?
     @Published var lastUpdated: Date?
     @Published var isLoading = false
-    var onStatusChange: ((Bool) -> Void)?
     var onUpdate: (() -> Void)?
     private let meta = MetaBox()
     private var timer: Timer?
@@ -41,7 +35,6 @@ private final class UsageStore: ObservableObject {
         if let snap = readSnapshot() {
             providers = snap.providers
             lastUpdated = Date(timeIntervalSince1970: snap.ts)
-            onStatusChange?(!snap.providers.isEmpty && snap.providers.allSatisfy { $0.error != nil })
             onUpdate?()
         }
         refresh()
@@ -62,11 +55,9 @@ private final class UsageStore: ObservableObject {
         let box = meta
         Task.detached(priority: .userInitiated) {
             let payload = await fetchAll(fresh: true, meta: box)
-            let failed = !payload.providers.isEmpty && payload.providers.allSatisfy { $0.error != nil }
             await MainActor.run {
                 self.providers = payload.providers; self.elapsedMs = payload.elapsedMs
-                self.lastUpdated = Date(); self.isLoading = false; self.onStatusChange?(failed)
-                self.onUpdate?()
+                self.lastUpdated = Date(); self.isLoading = false; self.onUpdate?()
             }
         }
     }
@@ -201,145 +192,111 @@ private final class InstantPanel: NSPanel {
 
 @MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var item: NSStatusItem!
     private var panel: InstantPanel!
     private var hosting: NSHostingView<PopoverView>!
-    private var vfx: NSVisualEffectView!
     private let store = UsageStore()
     private var activity: NSObjectProtocol?
     private var sigSource: DispatchSourceSignal?
-    private var globalClickMonitor: Any?
-    private var localKeyMonitor: Any?
+    private var clickMonitor: Any?
+    private var keyMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-            reason: "Instant menu bar usage popover"
+            reason: "Instant AI Usage HUD"
         )
         ProviderIcons.warmUp()
-
-        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let b = item.button {
-            b.image = ProviderIcons.barIcon(hasError: false); b.toolTip = "AI Usage"
-            b.action = #selector(toggle(_:)); b.target = self
-            b.sendAction(on: [.leftMouseDown])
-        }
 
         let hv = NSHostingView(rootView: PopoverView(store: store))
         hv.translatesAutoresizingMaskIntoConstraints = false
         hosting = hv
 
         let ve = NSVisualEffectView()
-        ve.material = .popover
-        ve.blendingMode = .behindWindow
-        ve.state = .active
-        ve.wantsLayer = true
-        ve.layer?.cornerRadius = 12
-        ve.layer?.masksToBounds = true
-        ve.layer?.borderWidth = 0.5
-        ve.layer?.borderColor = NSColor.separatorColor.cgColor
+        ve.material = .popover; ve.blendingMode = .behindWindow; ve.state = .active
+        ve.wantsLayer = true; ve.layer?.cornerRadius = 14; ve.layer?.masksToBounds = true
+        ve.layer?.borderWidth = 0.5; ve.layer?.borderColor = NSColor.separatorColor.cgColor
         ve.addSubview(hv)
         NSLayoutConstraint.activate([
-            hv.topAnchor.constraint(equalTo: ve.topAnchor),
-            hv.bottomAnchor.constraint(equalTo: ve.bottomAnchor),
-            hv.leadingAnchor.constraint(equalTo: ve.leadingAnchor),
-            hv.trailingAnchor.constraint(equalTo: ve.trailingAnchor),
+            hv.topAnchor.constraint(equalTo: ve.topAnchor), hv.bottomAnchor.constraint(equalTo: ve.bottomAnchor),
+            hv.leadingAnchor.constraint(equalTo: ve.leadingAnchor), hv.trailingAnchor.constraint(equalTo: ve.trailingAnchor),
         ])
-        vfx = ve
 
-        let p = InstantPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 416, height: 320),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        p.isOpaque = false
-        p.backgroundColor = .clear
-        p.hasShadow = true
-        p.level = .statusBar
-        p.animationBehavior = .none
-        p.isMovable = false
+        let p = InstantPanel(contentRect: NSRect(x: 0, y: 0, width: 416, height: 320),
+                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true
+        p.level = .floating; p.animationBehavior = .none; p.isMovableByWindowBackground = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         p.contentView = ve
         panel = p
 
-        store.onStatusChange = { [weak self] err in self?.item.button?.image = ProviderIcons.barIcon(hasError: err) }
         store.onUpdate = { [weak self] in self?.resizePanel(keepTop: true) }
         store.start()
         resizePanel(keepTop: false)
 
         signal(SIGUSR1, SIG_IGN)
         let sig = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
-        sig.setEventHandler { [weak self] in self?.toggle(nil) }
+        sig.setEventHandler { [weak self] in self?.toggle() }
         sig.resume()
         sigSource = sig
+
+        if !CommandLine.arguments.contains("--background") { openPanel() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        toggle(nil)
-        return false
+        toggle(); return false
     }
 
-    func application(_ application: NSApplication, open urls: [URL]) {
-        toggle(nil)
-    }
+    func application(_ application: NSApplication, open urls: [URL]) { toggle() }
 
     private func resizePanel(keepTop: Bool) {
         hosting.layoutSubtreeIfNeeded()
-        let fit = hosting.fittingSize
-        let size = NSSize(width: 416, height: max(120, fit.height))
+        let size = NSSize(width: 416, height: max(120, hosting.fittingSize.height))
         if keepTop && panel.isVisible {
             let old = panel.frame
-            let newFrame = NSRect(x: old.origin.x, y: old.maxY - size.height, width: size.width, height: size.height)
-            panel.setFrame(newFrame, display: true)
+            panel.setFrame(NSRect(x: old.origin.x, y: old.maxY - size.height, width: size.width, height: size.height), display: true)
         } else {
             panel.setContentSize(size)
         }
     }
 
-    private func positionUnderButton(_ b: NSStatusBarButton) {
-        guard let bw = b.window else { return }
-        let rect = bw.convertToScreen(b.convert(b.bounds, to: nil))
-        let sz = panel.frame.size
-        let screen = bw.screen ?? NSScreen.main
+    private func centerOnActiveScreen() {
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
         let vis = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        var x = rect.midX - sz.width / 2
-        x = min(max(vis.minX + 8, x), vis.maxX - sz.width - 8)
-        let y = rect.minY - sz.height - 6
+        let sz = panel.frame.size
+        let x = vis.midX - sz.width / 2
+        let y = vis.minY + (vis.height - sz.height) * 0.62
         panel.setFrameOrigin(NSPoint(x: x.rounded(), y: y.rounded()))
+    }
+
+    private func openPanel() {
+        centerOnActiveScreen()
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor in self?.closePanel() }
+        }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
+            if ev.keyCode == 53 { self?.closePanel(); return nil }
+            if ev.modifierFlags.contains(.command) {
+                if ev.charactersIgnoringModifiers == "r" { self?.store.refresh(); return nil }
+                if ev.charactersIgnoringModifiers == "q" { NSApp.terminate(nil); return nil }
+            }
+            return ev
+        }
+        DispatchQueue.main.async { [weak self] in self?.store.refreshIfStale(90) }
     }
 
     private func closePanel() {
         guard panel.isVisible else { return }
         panel.orderOut(nil)
-        item.button?.highlight(false)
-        if let m = globalClickMonitor { NSEvent.removeMonitor(m); globalClickMonitor = nil }
-        if let m = localKeyMonitor { NSEvent.removeMonitor(m); localKeyMonitor = nil }
+        NSApp.hide(nil)
+        if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
+        if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
     }
 
-    @objc private func toggle(_ sender: AnyObject?) {
-        guard let b = item.button else { return }
-        if panel.isVisible {
-            closePanel()
-            return
-        }
-        positionUnderButton(b)
-        panel.orderFrontRegardless()
-        b.highlight(true)
-
-        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor in self?.closePanel() }
-        }
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
-            if ev.keyCode == 53 { self?.closePanel(); return nil }
-            return ev
-        }
-
-        DispatchQueue.main.async { [weak self] in
-            self?.store.refreshIfStale(90)
-        }
-    }
+    private func toggle() { panel.isVisible ? closePanel() : openPanel() }
 }
 
 @main
