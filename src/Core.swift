@@ -16,6 +16,7 @@ struct QuotaRow: Codable, Identifiable {
     let detail: String
     let reset: String?
     var segments: [QuotaSegment]? = nil
+    var pacePct: Double? = nil
     var id: String { "\(label)-\(detail)" }
 }
 
@@ -158,11 +159,27 @@ func parseISO(_ s: String) -> Date? {
     f.formatOptions = [.withInternetDateTime]
     return f.date(from: s)
 }
+func parseTS(_ v: Any?) -> Double? {
+    if let n = num(v) { return n > 1e12 ? n / 1000 : n }
+    if let s = v as? String, let d = parseISO(s) { return d.timeIntervalSince1970 }
+    return nil
+}
+func paceFromRange(_ start: Any?, _ end: Any?) -> Double? {
+    guard let s = parseTS(start), let e = parseTS(end), e > s else { return nil }
+    return min(max((Date().timeIntervalSince1970 - s) / (e - s) * 100, 0), 100)
+}
+func paceFromReset(_ reset: Any?, windowSecs: Double) -> Double? {
+    guard windowSecs > 0, let e = parseTS(reset) else { return nil }
+    return paceFromRange(e - windowSecs, e)
+}
+func monthPacePct() -> Double {
+    let cal = Calendar.current, now = Date()
+    let s = cal.date(from: cal.dateComponents([.year, .month], from: now))!
+    let e = cal.date(byAdding: .month, value: 1, to: s)!
+    return min(max((now.timeIntervalSince1970 - s.timeIntervalSince1970) / (e.timeIntervalSince1970 - s.timeIntervalSince1970) * 100, 0), 100)
+}
 func fmtReset(_ v: Any?) -> String? {
-    let ts: Double
-    if let n = num(v) { ts = n > 1e12 ? n / 1000 : n }
-    else if let s = v as? String, let d = parseISO(s) { ts = d.timeIntervalSince1970 }
-    else { return nil }
+    guard let ts = parseTS(v) else { return nil }
     let diff = ts - Date().timeIntervalSince1970
     if diff <= 0 { return "resets soon" }
     let m = Int(diff / 60), h = m / 60, d = h / 24
@@ -236,8 +253,8 @@ func cookieHdr(_ m: [String: String]) -> String { m.keys.sorted().map { "\($0)=\
 func errRes(_ id: String, _ name: String, _ t0: Double, _ msg: String, tag: String? = nil) -> ProviderResult {
     ProviderResult(id: id, name: name, tag: tag, ms: elapsed(t0), error: msg)
 }
-func pctRow(_ lbl: String, _ pct: Double, _ reset: Any? = nil, dec: Int = 0, segments: [QuotaSegment]? = nil) -> QuotaRow {
-    QuotaRow(label: lbl, usedPct: pct, detail: String(format: "%.\(dec)f%% used", pct), reset: fmtReset(reset), segments: segments)
+func pctRow(_ lbl: String, _ pct: Double, _ reset: Any? = nil, dec: Int = 0, segments: [QuotaSegment]? = nil, pace: Double? = nil) -> QuotaRow {
+    QuotaRow(label: lbl, usedPct: pct, detail: String(format: "%.\(dec)f%% used", pct), reset: fmtReset(reset), segments: segments, pacePct: pace)
 }
 
 // MARK: - Firefox Cookie Loader (Single Cached Read Per Run)
@@ -274,15 +291,15 @@ actor FirefoxCookies {
 
 func parseClaude(_ d: JObj, tag: String?, src: String, t0: Double) -> ProviderResult {
     var q: [QuotaRow] = []
-    for (lbl, k) in [("5h", "five_hour"), ("Weekly", "seven_day"), ("Weekly Opus", "seven_day_opus"), ("Weekly Sonnet", "seven_day_sonnet")] {
-        if let o = obj(d, k), let pct = num(o["utilization"]) { q.append(pctRow(lbl, pct, o["resets_at"])) }
+    for (lbl, k, win) in [("5h", "five_hour", 18000.0), ("Weekly", "seven_day", 604800.0), ("Weekly Opus", "seven_day_opus", 604800.0), ("Weekly Sonnet", "seven_day_sonnet", 604800.0)] {
+        if let o = obj(d, k), let pct = num(o["utilization"]) { q.append(pctRow(lbl, pct, o["resets_at"], pace: paceFromReset(o["resets_at"], windowSecs: win))) }
     }
     if let ex = obj(d, "extra_usage"), ex["is_enabled"] as? Bool == true, let lim = num(ex["monthly_limit"]) {
         let div = pow(10.0, num(ex["decimal_places"]) ?? 2), u = (num(ex["used_credits"]) ?? 0) / div, l = lim / div
-        q.append(QuotaRow(label: "Monthly", usedPct: num(ex["utilization"]) ?? (l > 0 ? u / l * 100 : 0), detail: "\(fmtUsd(u)) / \(fmtUsd(l))", reset: fmtReset(ex["resets_at"]) ?? nextMonthReset()))
+        q.append(QuotaRow(label: "Monthly", usedPct: num(ex["utilization"]) ?? (l > 0 ? u / l * 100 : 0), detail: "\(fmtUsd(u)) / \(fmtUsd(l))", reset: fmtReset(ex["resets_at"]) ?? nextMonthReset(), pacePct: monthPacePct()))
     } else if let sp = obj(d, "spend"), sp["enabled"] as? Bool == true, let lo = obj(sp, "limit"), let lm = num(lo["amount_minor"]) {
         let div = pow(10.0, num(lo["exponent"]) ?? 2), u = (num(obj(sp, "used")?["amount_minor"]) ?? 0) / div, l = lm / div
-        q.append(QuotaRow(label: "Monthly", usedPct: num(sp["percent"]) ?? (l > 0 ? u / l * 100 : 0), detail: "\(fmtUsd(u)) / \(fmtUsd(l))", reset: fmtReset(sp["resets_at"]) ?? nextMonthReset()))
+        q.append(QuotaRow(label: "Monthly", usedPct: num(sp["percent"]) ?? (l > 0 ? u / l * 100 : 0), detail: "\(fmtUsd(u)) / \(fmtUsd(l))", reset: fmtReset(sp["resets_at"]) ?? nextMonthReset(), pacePct: monthPacePct()))
     }
     return ProviderResult(id: "claude", name: "Claude", tag: tag, status: "active", quotas: q,
                           summary: q.isEmpty ? "No active quota windows reported" : nil, source: src, ms: elapsed(t0))
@@ -359,9 +376,9 @@ func fetchDevin() async -> ProviderResult {
     let tag = [str(di, "accountDisplayName"), pi["isEnterprise"] as? Bool == true ? "Enterprise" : str(pi, "planName")].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     var q: [QuotaRow] = []
     let lim = num(ps["acuLimit"]) ?? num(ps["primaryAcuLimit"]) ?? 0, used = num(ps["acuConsumed"]) ?? 0
-    if lim > 0 { q.append(QuotaRow(label: "Cycle", usedPct: used / lim * 100, detail: "\(String(format: "%.2f", used)) / \(Int(lim)) ACUs", reset: fmtReset(ps["planEnd"]))) }
-    for (lbl, rk, tk) in [("Daily", "dailyQuotaRemainingPercent", "dailyQuotaResetAtUnix"), ("Weekly", "weeklyQuotaRemainingPercent", "weeklyQuotaResetAtUnix")] {
-        if let rem = num(ps[rk]) { q.append(pctRow(lbl, max(0, 100 - rem), ps[tk])) }
+    if lim > 0 { q.append(QuotaRow(label: "Cycle", usedPct: used / lim * 100, detail: "\(String(format: "%.2f", used)) / \(Int(lim)) ACUs", reset: fmtReset(ps["planEnd"]), pacePct: paceFromRange(ps["planStart"], ps["planEnd"]) ?? monthPacePct())) }
+    for (lbl, rk, tk, win) in [("Daily", "dailyQuotaRemainingPercent", "dailyQuotaResetAtUnix", 86400.0), ("Weekly", "weeklyQuotaRemainingPercent", "weeklyQuotaResetAtUnix", 604800.0)] {
+        if let rem = num(ps[rk]) { q.append(pctRow(lbl, max(0, 100 - rem), ps[tk], pace: paceFromReset(ps[tk], windowSecs: win))) }
     }
     return ProviderResult(id: "devin", name: "Devin", tag: tag.isEmpty ? nil : tag, status: "active", quotas: q,
                           summary: q.isEmpty ? "No active quota data" : nil, source: "devin-rpc", ms: elapsed(t0))
@@ -445,7 +462,7 @@ func fetchAugment(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
     }
     let active = obj(obj(sub, "subscription"), "ActiveSubscription")
     if q.isEmpty, let lim = AUGMENT_LIMIT {
-        q.append(QuotaRow(label: "Monthly", usedPct: local.monthUsd / lim * 100, detail: "\(fmtUsd(local.monthUsd)) / \(fmtUsd(lim))", reset: fmtReset(active?["end_date"]) ?? nextMonthReset()))
+        q.append(QuotaRow(label: "Monthly", usedPct: local.monthUsd / lim * 100, detail: "\(fmtUsd(local.monthUsd)) / \(fmtUsd(lim))", reset: fmtReset(active?["end_date"]) ?? nextMonthReset(), pacePct: monthPacePct()))
     }
     let top = local.byModel.sorted { $0.value > $1.value }.prefix(3).map { "\($0.key) \(fmtUsd($0.value))" }
     let subParts = q.isEmpty ? top : (["\(fmtUsd(local.todayUsd)) today", "\(fmtTokens(local.tokens)) tokens"] + top)
@@ -498,12 +515,12 @@ func fetchCodex(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
     let plan = str(u, "plan_type") ?? planFb ?? ""
     var q: [QuotaRow] = [], rl = obj(u, "rate_limit")
     if let pw = obj(rl, "primary_window") {
-        let hrs = Int(((num(pw["limit_window_seconds"]) ?? 18000) / 3600).rounded())
-        q.append(pctRow("\(hrs)h", num(pw["used_percent"]) ?? 0, pw["reset_at"]))
+        let secs = num(pw["limit_window_seconds"]) ?? 18000, hrs = Int((secs / 3600).rounded())
+        q.append(pctRow("\(hrs)h", num(pw["used_percent"]) ?? 0, pw["reset_at"], pace: paceFromReset(pw["reset_at"], windowSecs: secs)))
     }
     if let sw = obj(rl, "secondary_window") {
-        let days = Int(((num(sw["limit_window_seconds"]) ?? 604800) / 86400).rounded())
-        q.append(pctRow(days == 7 ? "Weekly" : "\(days)d", num(sw["used_percent"]) ?? 0, sw["reset_at"]))
+        let secs = num(sw["limit_window_seconds"]) ?? 604800, days = Int((secs / 86400).rounded())
+        q.append(pctRow(days == 7 ? "Weekly" : "\(days)d", num(sw["used_percent"]) ?? 0, sw["reset_at"], pace: paceFromReset(sw["reset_at"], windowSecs: secs)))
     }
     return ProviderResult(id: "codex", name: "Codex", tag: ["ChatGPT", plan.isEmpty ? nil : plan.capitalized].compactMap { $0 }.joined(separator: " · "),
                           status: rl?["limit_reached"] as? Bool == true ? "depleted" : "active",
@@ -528,7 +545,8 @@ func fetchAntigravity() async -> ProviderResult {
         let q = wins.compactMap { w -> QuotaRow? in
             let id = str(w, "id") ?? "", lbl = str(w, "label") ?? "Quota"
             guard !isThirdPartyAg(id, lbl) else { return nil }
-            return pctRow(shortAg(id, lbl), num(w["usedPercent"]) ?? 0, w["resetsAt"], dec: 1)
+            let winSecs = (num(w["windowDurationMins"]) ?? (id.contains("weekly") ? 10080 : 300)) * 60
+            return pctRow(shortAg(id, lbl), num(w["usedPercent"]) ?? 0, w["resetsAt"], dec: 1, pace: paceFromReset(w["resetsAt"], windowSecs: winSecs))
         }
         return ProviderResult(id: "antigravity", name: "Antigravity", tag: str(obj(j, "auth"), "label") ?? "Google", status: "active", quotas: q, source: "t3-cache", ms: elapsed(t0))
     }
@@ -542,7 +560,8 @@ func fetchAntigravity() async -> ProviderResult {
         for b in (g["buckets"] as? [JObj] ?? []) {
             let id = str(b, "id") ?? "", name = str(b, "name") ?? "Quota"
             guard !isThirdPartyAg(id, name) else { continue }
-            q.append(pctRow(shortAg(id, name), max(0, min(100, (1 - (num(b["remaining_fraction"]) ?? 1)) * 100)), b["reset_time"], dec: 1))
+            let winSecs = id.contains("weekly") ? 604800.0 : 18000.0
+            q.append(pctRow(shortAg(id, name), max(0, min(100, (1 - (num(b["remaining_fraction"]) ?? 1)) * 100)), b["reset_time"], dec: 1, pace: paceFromReset(b["reset_time"], windowSecs: winSecs)))
         }
     }
     return ProviderResult(id: "antigravity", name: "Antigravity", tag: "Google", status: "active", quotas: q, source: "agy-cli", ms: elapsed(t0))
@@ -614,7 +633,8 @@ func fetchGrok(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
                 return QuotaSegment(label: grokProductName(name), pct: u, color: grokProductColor(name))
             }.sorted { $0.pct > $1.pct }
 
-            q.append(pctRow(lbl, pct, resetAt, segments: segs.isEmpty ? nil : segs))
+            let pace = paceFromRange(period?["start"] ?? cfg["billingPeriodStart"], resetAt)
+            q.append(pctRow(lbl, pct, resetAt, segments: segs.isEmpty ? nil : segs, pace: pace))
             if pct >= 100 { status = "depleted" }
 
             if let cap = num(obj(cfg, "onDemandCap")?["val"]), cap > 0 {
@@ -672,8 +692,8 @@ func fetchOpenCode(meta: MetaBox) async -> ProviderResult {
         return errRes("opencode", "OpenCode", t0, code == 0 ? "Could not reach OpenCode API" : "HTTP \(code) from OpenCode API", tag: "Go")
     }
     var q: [QuotaRow] = []
-    for (lbl, k) in [("5h", "fiveHour"), ("Weekly", "weekly")] {
-        if let w = obj(go, k), let pct = num(w["usedPercent"]) { q.append(pctRow(lbl, pct, w["resetsAt"])) }
+    for (lbl, k, win) in [("5h", "fiveHour", 18000.0), ("Weekly", "weekly", 604800.0)] {
+        if let w = obj(go, k), let pct = num(w["usedPercent"]) { q.append(pctRow(lbl, pct, w["resetsAt"], pace: paceFromReset(w["resetsAt"], windowSecs: win))) }
     }
     return ProviderResult(id: "opencode", name: "OpenCode", tag: "Go", status: "active", quotas: q,
                           summary: q.isEmpty ? "No active quota windows" : nil, source: "opencode-go", ms: elapsed(t0))

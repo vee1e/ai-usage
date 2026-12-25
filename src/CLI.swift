@@ -13,18 +13,24 @@ private func renderPretty(_ payload: UsagePayload, noColor: Bool) {
         default: return "32"
         }
     }
-    func bar(_ p: Double, _ segs: [QuotaSegment]? = nil, width: Int = 20) -> String {
+    func bar(_ p: Double, _ segs: [QuotaSegment]? = nil, _ pace: Double? = nil, width: Int = 20) -> String {
+        var cells: [(String, String)] = Array(repeating: ("90", "─"), count: width)
         if let segs, !segs.isEmpty {
-            var out = "", used = 0
+            var pos = 0
             for s in segs {
-                let n = min(width - used, max(s.pct > 0 ? 1 : 0, Int(((min(max(s.pct, 0), 100) / 100) * Double(width)).rounded())))
-                if n > 0 { out += c(segAnsi(s.color), String(repeating: "━", count: n)); used += n }
+                let n = min(width - pos, max(s.pct > 0 ? 1 : 0, Int(((min(max(s.pct, 0), 100) / 100) * Double(width)).rounded())))
+                for _ in 0..<n { cells[pos] = (segAnsi(s.color), "━"); pos += 1 }
             }
-            return out + c("90", String(repeating: "─", count: max(0, width - used)))
+        } else {
+            let cl = min(max(p, 0), 100), filled = Int(((cl / 100) * Double(width)).rounded())
+            if filled == 0 && cl > 0 { cells[0] = (pctCol(cl), "╸") }
+            else { for i in 0..<min(width, filled) { cells[i] = (pctCol(cl), "━") } }
         }
-        let cl = min(max(p, 0), 100), filled = Int(((cl / 100) * Double(width)).rounded())
-        if filled == 0 && cl > 0 { return c(pctCol(cl), "╸") + c("90", String(repeating: "─", count: width - 1)) }
-        return c(pctCol(cl), String(repeating: "━", count: filled)) + c("90", String(repeating: "─", count: width - filled))
+        if let pace, pace > 2, pace < 98 {
+            let idx = min(width - 1, max(0, Int(((pace / 100) * Double(width)).rounded()) - 1))
+            cells[idx] = ("97", "│")
+        }
+        return cells.map { c($0.0, $0.1) }.joined()
     }
     func strip(_ s: String) -> String { s.replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression) }
     func padR(_ s: String, _ w: Int) -> String { s + String(repeating: " ", count: max(0, w - s.count)) }
@@ -47,7 +53,7 @@ private func renderPretty(_ payload: UsagePayload, noColor: Bool) {
                 let pct = c(pctCol(q.usedPct), padL(String(format: "%.1f%%", q.usedPct), 6))
                 let det = q.reset != nil ? padR(q.detail, detailW) : q.detail
                 let rst = q.reset.map { "  \(c("2", $0))" } ?? ""
-                lines.append("  \(c("2", padR(q.label, labelW)))  \(bar(q.usedPct, q.segments))  \(pct)  \(det)\(rst)")
+                lines.append("  \(c("2", padR(q.label, labelW)))  \(bar(q.usedPct, q.segments, q.pacePct))  \(pct)  \(det)\(rst)")
                 if let segs = q.segments, !segs.isEmpty {
                     let leg = segs.map { "\(c(segAnsi($0.color), "●")) \(c("2", "\($0.label) \(Int($0.pct.rounded()))%"))" }.joined(separator: "  ")
                     lines.append("  \(leg)")

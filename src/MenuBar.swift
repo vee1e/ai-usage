@@ -149,20 +149,26 @@ private struct ProviderRow: View {
                                 GeometryReader { g in
                                     let w = g.size.width
                                     ZStack(alignment: .leading) {
-                                        RoundedRectangle(cornerRadius: 2, style: .continuous).fill(Theme.track)
+                                        RoundedRectangle(cornerRadius: 3, style: .continuous).fill(Theme.track)
                                         if let segs = q.segments, !segs.isEmpty {
                                             HStack(spacing: 2) {
                                                 ForEach(segs) { s in
                                                     let sw = max(3, w * (min(max(s.pct, 0), 100) / 100))
                                                     Rectangle().fill(segColor(s.color)).frame(width: sw)
                                                 }
-                                            }.frame(maxWidth: w, alignment: .leading).clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
+                                            }.frame(maxWidth: w, alignment: .leading).clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
                                         } else {
                                             let f = cl > 0 ? max(3, w * (cl / 100)) : 0
-                                            if f > 0 { RoundedRectangle(cornerRadius: 2, style: .continuous).fill(barColor(cl)).frame(width: min(w, f)) }
+                                            if f > 0 { RoundedRectangle(cornerRadius: 3, style: .continuous).fill(barColor(cl)).frame(width: min(w, f)) }
+                                        }
+                                        if let pace = q.pacePct, pace > 1, pace < 99 {
+                                            let px = w * (pace / 100)
+                                            Rectangle().fill(Theme.bg).frame(width: 4, height: 11).position(x: px, y: 3.5)
+                                            RoundedRectangle(cornerRadius: 0.75, style: .continuous)
+                                                .fill(Color.white.opacity(0.92)).frame(width: 1.5, height: 11).position(x: px, y: 3.5)
                                         }
                                     }
-                                }.frame(height: 5)
+                                }.frame(height: 7)
 
                                 Text(String(format: "%.1f%%", q.usedPct))
                                     .font(.system(size: 12.5, weight: .medium, design: .monospaced))
