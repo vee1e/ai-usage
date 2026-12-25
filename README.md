@@ -2,18 +2,17 @@
 
 # ai-usage
 
-**Check every coding-agent quota from one native command or one menu bar click.** Fetches Claude, Devin, Augment Code, Codex (ChatGPT), Antigravity, Grok, and OpenCode concurrently in pure compiled Swift — zero JS runtime, zero external dependencies, ~6 ms cached and ~500 ms live.
+**Check every coding-agent quota from one command or one menu bar click.** Track Claude, Devin, Augment Code, Codex (ChatGPT), Antigravity, Grok, and OpenCode together in one place.
 
 </div>
 
-## Why
+## What it does
 
-Coding-agent subscriptions split their limits across half a dozen dashboards, CLIs, and rolling windows. Most IDE shells only expose one provider at a time, and checking the rest means clicking through browser tabs or running a heavy Electron app.
+Coding-agent subscriptions split their limits across half a dozen dashboards, CLIs, and rolling windows. Instead of clicking through browser tabs or running a heavy desktop app, `ai-usage` gives you a native terminal command and a quiet macOS menu bar widget that show every provider at once.
 
-`ai-usage` compiles directly to two tiny native Swift binaries sharing one core engine (`src/Core.swift`) using `URLSession`, C `libsqlite3`, and `SwiftUI`:
-
-- **Zero runtime overhead**: no Bun, no Node, no Python, no Electron, and no subprocess spawning between the menu bar and the CLI.
-- **Smart local caching** (`~/.cache/ai-usage/`, mode `0600`): 60s fast snapshot cache (~6 ms wall-clock CLI), ChatGPT JWT token reuse (cuts Codex from 2 sequential RTTs to 1), Claude org-tag and Grok tier caching, mtime-keyed incremental Augment `.jsonl` scanning, and zero-copy read-only SQLite `json_extract` aggregation for OpenCode.
+- **Instant answers.** Reads from a fresh local cache when you run it back-to-back, and fetches all providers in parallel when refreshing live.
+- **Native macOS menu bar app.** Lives quietly in your menu bar with no Dock icon, refreshes automatically in the background, and stays in sync with the CLI.
+- **Zero extra runtimes.** No Node, Bun, Python, or Electron required.
 
 ## Quick start
 
@@ -22,7 +21,7 @@ Requires Xcode Command Line Tools (`swiftc`) on macOS (or Swift on Linux for `--
 ```bash
 git clone https://github.com/vee1e/ai-usage.git
 cd ai-usage
-./install.sh              # compiles CLI + macOS menu bar helper and starts LaunchAgent
+./install.sh              # installs CLI and macOS menu bar app
 ```
 
 CLI only:
@@ -34,8 +33,8 @@ CLI only:
 Make sure `~/.local/bin` is on your `PATH`, then run:
 
 ```bash
-ai-usage                          # instant (~6ms) if fresh (<60s), else live
-ai-usage --fresh                  # force live API refresh (~500ms)
+ai-usage                          # uses fresh cache (<60s), or fetches live
+ai-usage --fresh                  # force a live refresh
 ai-usage --only claude,devin,augment
 ai-usage --json
 ```
@@ -48,7 +47,7 @@ If your Augment plan uses a fixed monthly USD budget instead of a credit balance
 
 ## Output
 
-All providers run in parallel (`withTaskGroup`) with per-provider timeouts so one slow or unconfigured provider never stalls the rest:
+All providers fetch in parallel with individual timeouts so one slow or unconfigured provider never holds up the rest:
 
 ```text
   AI Usage                                                                    490ms
@@ -109,11 +108,11 @@ All providers run in parallel (`withTaskGroup`) with per-provider timeouts so on
 
 ## Menu bar
 
-`src/Core.swift` + `src/MenuBar.swift` compile into `~/.local/bin/ai-usage-bar`, a native AppKit + SwiftUI accessory process (`NSApp.setActivationPolicy(.accessory)`, no Dock icon).
+The menu bar app (`~/.local/bin/ai-usage-bar`) runs natively on macOS with no Dock icon.
 
-- Sits in the top menu bar as a single template bar-chart icon; no percentages clutter the bar.
-- Hydrates immediately from `~/.cache/ai-usage/snapshot.json` on startup, then refreshes in-process via `URLSession` every 5 minutes and on open if older than 60 seconds (zero subprocess spawning).
-- Writes each refresh back to the shared snapshot cache so terminal `ai-usage` calls return in ~6 ms.
+- Sits in the top menu bar as a single bar-chart icon, with no percentages cluttering the bar.
+- Loads the latest snapshot immediately on open, then refreshes automatically every 5 minutes and whenever the cached data is older than 60 seconds.
+- Shares its cache with the terminal command so both stay in sync.
 
 Manage the LaunchAgent:
 
