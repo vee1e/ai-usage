@@ -15,6 +15,7 @@ struct QuotaRow: Codable, Identifiable {
     let usedPct: Double
     let detail: String
     let reset: String?
+    var resetTs: Double? = nil
     var segments: [QuotaSegment]? = nil
     var pacePct: Double? = nil
     var id: String { "\(label)-\(detail)" }
@@ -255,7 +256,7 @@ func errRes(_ id: String, _ name: String, _ t0: Double, _ msg: String, tag: Stri
     ProviderResult(id: id, name: name, tag: tag, ms: elapsed(t0), error: msg)
 }
 func pctRow(_ lbl: String, _ pct: Double, _ reset: Any? = nil, dec: Int = 0, segments: [QuotaSegment]? = nil, pace: Double? = nil) -> QuotaRow {
-    QuotaRow(label: lbl, usedPct: pct, detail: String(format: "%.\(dec)f%% used", pct), reset: fmtReset(reset), segments: segments, pacePct: pace)
+    QuotaRow(label: lbl, usedPct: pct, detail: String(format: "%.\(dec)f%% used", pct), reset: fmtReset(reset), resetTs: parseTS(reset), segments: segments, pacePct: pace)
 }
 
 // MARK: - Firefox Cookie Loader (Single Cached Read Per Run)
@@ -297,10 +298,12 @@ func parseClaude(_ d: JObj, tag: String?, src: String, t0: Double) -> ProviderRe
     }
     if let ex = obj(d, "extra_usage"), ex["is_enabled"] as? Bool == true, let lim = num(ex["monthly_limit"]) {
         let div = pow(10.0, num(ex["decimal_places"]) ?? 2), u = (num(ex["used_credits"]) ?? 0) / div, l = lim / div
-        q.append(QuotaRow(label: "Monthly", usedPct: num(ex["utilization"]) ?? (l > 0 ? u / l * 100 : 0), detail: "\(fmtUsd(u)) / \(fmtUsd(l))", reset: fmtReset(ex["resets_at"]) ?? nextMonthReset(), pacePct: monthPacePct()))
+        let rts = parseTS(ex["resets_at"]) ?? utcMonthBounds().1.timeIntervalSince1970
+        q.append(QuotaRow(label: "Monthly", usedPct: num(ex["utilization"]) ?? (l > 0 ? u / l * 100 : 0), detail: "\(fmtUsd(u)) / \(fmtUsd(l))", reset: fmtReset(rts) ?? nextMonthReset(), resetTs: rts, pacePct: monthPacePct()))
     } else if let sp = obj(d, "spend"), sp["enabled"] as? Bool == true, let lo = obj(sp, "limit"), let lm = num(lo["amount_minor"]) {
         let div = pow(10.0, num(lo["exponent"]) ?? 2), u = (num(obj(sp, "used")?["amount_minor"]) ?? 0) / div, l = lm / div
-        q.append(QuotaRow(label: "Monthly", usedPct: num(sp["percent"]) ?? (l > 0 ? u / l * 100 : 0), detail: "\(fmtUsd(u)) / \(fmtUsd(l))", reset: fmtReset(sp["resets_at"]) ?? nextMonthReset(), pacePct: monthPacePct()))
+        let rts = parseTS(sp["resets_at"]) ?? utcMonthBounds().1.timeIntervalSince1970
+        q.append(QuotaRow(label: "Monthly", usedPct: num(sp["percent"]) ?? (l > 0 ? u / l * 100 : 0), detail: "\(fmtUsd(u)) / \(fmtUsd(l))", reset: fmtReset(rts) ?? nextMonthReset(), resetTs: rts, pacePct: monthPacePct()))
     }
     return ProviderResult(id: "claude", name: "Claude", tag: tag, status: "active", quotas: q,
                           summary: q.isEmpty ? "No active quota windows reported" : nil, source: src, ms: elapsed(t0))
@@ -382,7 +385,7 @@ func fetchDevin() async -> ProviderResult {
             if let e = parseTS(ps["planEnd"]), abs(e - utcMonthBounds().1.timeIntervalSince1970) < 86_400 { return monthPacePct() }
             return paceFromRange(ps["planStart"], ps["planEnd"]) ?? monthPacePct()
         }()
-        q.append(QuotaRow(label: "Cycle", usedPct: used / lim * 100, detail: "\(String(format: "%.2f", used)) / \(Int(lim)) ACUs", reset: fmtReset(ps["planEnd"]), pacePct: devinPace))
+        q.append(QuotaRow(label: "Cycle", usedPct: used / lim * 100, detail: "\(String(format: "%.2f", used)) / \(Int(lim)) ACUs", reset: fmtReset(ps["planEnd"]), resetTs: parseTS(ps["planEnd"]), pacePct: devinPace))
     }
     for (lbl, rk, tk, win) in [("Daily", "dailyQuotaRemainingPercent", "dailyQuotaResetAtUnix", 86400.0), ("Weekly", "weeklyQuotaRemainingPercent", "weeklyQuotaResetAtUnix", 604800.0)] {
         if let rem = num(ps[rk]) { q.append(pctRow(lbl, max(0, 100 - rem), ps[tk], pace: paceFromReset(ps[tk], windowSecs: win))) }
@@ -464,12 +467,13 @@ func fetchAugment(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
             let nf = NumberFormatter(); nf.numberStyle = .decimal
             q.append(QuotaRow(label: "Credits", usedPct: used / tot * 100,
                               detail: "\(nf.string(from: NSNumber(value: used)) ?? "\(Int(used))") / \(nf.string(from: NSNumber(value: tot)) ?? "\(Int(tot))") credits",
-                              reset: fmtReset(w["resetAt"])))
+                              reset: fmtReset(w["resetAt"]), resetTs: parseTS(w["resetAt"])))
         }
     }
     let active = obj(obj(sub, "subscription"), "ActiveSubscription")
     if q.isEmpty, let lim = AUGMENT_LIMIT {
-        q.append(QuotaRow(label: "Monthly", usedPct: local.monthUsd / lim * 100, detail: "\(fmtUsd(local.monthUsd)) / \(fmtUsd(lim))", reset: fmtReset(active?["end_date"]) ?? nextMonthReset(), pacePct: monthPacePct()))
+        let rts = parseTS(active?["end_date"]) ?? utcMonthBounds().1.timeIntervalSince1970
+        q.append(QuotaRow(label: "Monthly", usedPct: local.monthUsd / lim * 100, detail: "\(fmtUsd(local.monthUsd)) / \(fmtUsd(lim))", reset: fmtReset(rts) ?? nextMonthReset(), resetTs: rts, pacePct: monthPacePct()))
     }
     let top = local.byModel.sorted { $0.value > $1.value }.prefix(3).map { "\($0.key) \(fmtUsd($0.value))" }
     let subParts = q.isEmpty ? top : (["\(fmtUsd(local.todayUsd)) today", "\(fmtTokens(local.tokens)) tokens"] + top)
@@ -646,12 +650,12 @@ func fetchGrok(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
 
             if let cap = num(obj(cfg, "onDemandCap")?["val"]), cap > 0 {
                 let used = num(obj(cfg, "onDemandUsed")?["val"]) ?? 0
-                q.append(QuotaRow(label: "On-demand", usedPct: used / cap * 100, detail: "\(fmtUsd(used / 100)) / \(fmtUsd(cap / 100))", reset: fmtReset(cfg["billingPeriodEnd"])))
+                q.append(QuotaRow(label: "On-demand", usedPct: used / cap * 100, detail: "\(fmtUsd(used / 100)) / \(fmtUsd(cap / 100))", reset: fmtReset(cfg["billingPeriodEnd"]), resetTs: parseTS(cfg["billingPeriodEnd"])))
                 if used < cap { status = "active" }
             } else if let add = obj(cfg, "additionalUsageLimit"), str(add, "state") == "STATE_LIMITED",
                       let lim = num(obj(add, "limit")?["val"]), lim > 0 {
                 let spent = num(obj(add, "spent")?["val"]) ?? 0
-                q.append(QuotaRow(label: "Extra usage", usedPct: spent / lim * 100, detail: "\(fmtUsd(spent / 100)) / \(fmtUsd(lim / 100))", reset: fmtReset(add["resetsAt"])))
+                q.append(QuotaRow(label: "Extra usage", usedPct: spent / lim * 100, detail: "\(fmtUsd(spent / 100)) / \(fmtUsd(lim / 100))", reset: fmtReset(add["resetsAt"]), resetTs: parseTS(add["resetsAt"])))
                 if add["reached"] as? Bool != true { status = "active" }
             }
 

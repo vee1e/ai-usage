@@ -91,6 +91,42 @@ private func segColor(_ name: String) -> Color {
     }
 }
 
+private func fmtExactCountdown(_ ts: Double, now: Date) -> String {
+    let rem = max(0, Int(ts - now.timeIntervalSince1970))
+    if rem == 0 { return "0s" }
+    let d = rem / 86400, h = (rem % 86400) / 3600, m = (rem % 3600) / 60, s = rem % 60
+    if d > 0 { return String(format: "%dd %02dh %02dm %02ds", d, h, m, s) }
+    if h > 0 { return String(format: "%dh %02dm %02ds", h, m, s) }
+    return String(format: "%dm %02ds", m, s)
+}
+
+private struct ResetLabel: View {
+    let text: String
+    let ts: Double?
+    let width: CGFloat?
+    @State private var hovering = false
+
+    var body: some View {
+        Group {
+            if hovering, let ts {
+                TimelineView(.periodic(from: .now, by: 1.0)) { ctx in
+                    Text(fmtExactCountdown(ts, now: ctx.date))
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(Theme.ink)
+                }
+            } else {
+                Text(text)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.muted)
+            }
+        }
+        .lineLimit(1)
+        .frame(width: width, height: 15, alignment: .trailing)
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+    }
+}
+
 private struct ProviderRow: View {
     let p: ProviderResult
 
@@ -100,7 +136,7 @@ private struct ProviderRow: View {
 
     var body: some View {
         let isEnded = p.quotas.isEmpty && p.error == nil
-        let hdrReset = (p.quotas.count == 1 && !p.quotas[0].detail.hasSuffix("% used")) ? p.quotas[0].reset : nil
+        let hdrQuota = (p.quotas.count == 1 && !p.quotas[0].detail.hasSuffix("% used")) ? p.quotas[0] : nil
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
@@ -126,8 +162,8 @@ private struct ProviderRow: View {
                 Spacer()
                 if isEnded, let s = p.summary {
                     Text(s).font(.system(size: 12)).foregroundStyle(Theme.muted)
-                } else if let r = hdrReset {
-                    Text(r).font(.system(size: 11.5)).foregroundStyle(Theme.muted)
+                } else if let hq = hdrQuota, let r = hq.reset {
+                    ResetLabel(text: r, ts: hq.resetTs, width: nil)
                 }
             }
 
@@ -175,11 +211,15 @@ private struct ProviderRow: View {
                                     .foregroundStyle(pctColor(q.usedPct))
                                     .frame(width: 48, alignment: .trailing)
 
-                                Text(rightMeta)
-                                    .font(.system(size: 11.5, design: pctOnly ? .default : .monospaced))
-                                    .foregroundStyle(pctOnly ? Theme.muted : Theme.sub)
-                                    .frame(width: 148, alignment: .trailing)
-                                    .lineLimit(1)
+                                if pctOnly {
+                                    ResetLabel(text: rightMeta, ts: q.resetTs, width: 148)
+                                } else {
+                                    Text(rightMeta)
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(Theme.sub)
+                                        .frame(width: 148, alignment: .trailing)
+                                        .lineLimit(1)
+                                }
                             }
                             if let segs = q.segments, !segs.isEmpty {
                                 HStack(spacing: 14) {
@@ -291,7 +331,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let p = InstantPanel(contentRect: NSRect(x: 0, y: 0, width: 680, height: 480),
                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         p.appearance = NSAppearance(named: .darkAqua)
-        p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true; p.hidesOnDeactivate = false
+        p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true; p.hidesOnDeactivate = false; p.acceptsMouseMovedEvents = true
         p.level = .floating; p.animationBehavior = .none; p.isMovableByWindowBackground = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         p.contentView = hv
