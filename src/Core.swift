@@ -172,6 +172,12 @@ func fmtReset(_ v: Any?) -> String? {
     }
     return h >= 1 ? (m % 60 > 0 ? "resets in \(h)h \(m % 60)m" : "resets in \(h)h") : "resets in \(max(1, m))m"
 }
+func nextMonthReset() -> String {
+    let cal = Calendar.current, now = Date()
+    let cur = cal.date(from: cal.dateComponents([.year, .month], from: now))!
+    let next = cal.date(byAdding: .month, value: 1, to: cur)!
+    return fmtReset(next.timeIntervalSince1970) ?? "resets next month"
+}
 func fileSig(_ path: String, wal: Bool = false) -> String? {
     let fm = FileManager.default
     guard let a = try? fm.attributesOfItem(atPath: path), let mt = a[.modificationDate] as? Date, let sz = a[.size] as? NSNumber else { return nil }
@@ -273,10 +279,10 @@ func parseClaude(_ d: JObj, tag: String?, src: String, t0: Double) -> ProviderRe
     }
     if let ex = obj(d, "extra_usage"), ex["is_enabled"] as? Bool == true, let lim = num(ex["monthly_limit"]) {
         let div = pow(10.0, num(ex["decimal_places"]) ?? 2), u = (num(ex["used_credits"]) ?? 0) / div, l = lim / div
-        q.append(QuotaRow(label: "Monthly", usedPct: num(ex["utilization"]) ?? (l > 0 ? u / l * 100 : 0), detail: "\(fmtUsd(u)) / \(fmtUsd(l))", reset: "monthly cycle"))
+        q.append(QuotaRow(label: "Monthly", usedPct: num(ex["utilization"]) ?? (l > 0 ? u / l * 100 : 0), detail: "\(fmtUsd(u)) / \(fmtUsd(l))", reset: fmtReset(ex["resets_at"]) ?? nextMonthReset()))
     } else if let sp = obj(d, "spend"), sp["enabled"] as? Bool == true, let lo = obj(sp, "limit"), let lm = num(lo["amount_minor"]) {
         let div = pow(10.0, num(lo["exponent"]) ?? 2), u = (num(obj(sp, "used")?["amount_minor"]) ?? 0) / div, l = lm / div
-        q.append(QuotaRow(label: "Monthly", usedPct: num(sp["percent"]) ?? (l > 0 ? u / l * 100 : 0), detail: "\(fmtUsd(u)) / \(fmtUsd(l))", reset: "monthly cycle"))
+        q.append(QuotaRow(label: "Monthly", usedPct: num(sp["percent"]) ?? (l > 0 ? u / l * 100 : 0), detail: "\(fmtUsd(u)) / \(fmtUsd(l))", reset: fmtReset(sp["resets_at"]) ?? nextMonthReset()))
     }
     return ProviderResult(id: "claude", name: "Claude", tag: tag, status: "active", quotas: q,
                           summary: q.isEmpty ? "No active quota windows reported" : nil, source: src, ms: elapsed(t0))
@@ -437,10 +443,10 @@ func fetchAugment(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
                               reset: fmtReset(w["resetAt"])))
         }
     }
-    if q.isEmpty, let lim = AUGMENT_LIMIT {
-        q.append(QuotaRow(label: "Monthly", usedPct: local.monthUsd / lim * 100, detail: "\(fmtUsd(local.monthUsd)) / \(fmtUsd(lim))", reset: "monthly cycle"))
-    }
     let active = obj(obj(sub, "subscription"), "ActiveSubscription")
+    if q.isEmpty, let lim = AUGMENT_LIMIT {
+        q.append(QuotaRow(label: "Monthly", usedPct: local.monthUsd / lim * 100, detail: "\(fmtUsd(local.monthUsd)) / \(fmtUsd(lim))", reset: fmtReset(active?["end_date"]) ?? nextMonthReset()))
+    }
     let top = local.byModel.sorted { $0.value > $1.value }.prefix(3).map { "\($0.key) \(fmtUsd($0.value))" }
     let subParts = q.isEmpty ? top : (["\(fmtUsd(local.todayUsd)) today", "\(fmtTokens(local.tokens)) tokens"] + top)
     return ProviderResult(id: "augment", name: "Augment", tag: active != nil ? (q.isEmpty ? "Metered" : "Plan") : nil,
