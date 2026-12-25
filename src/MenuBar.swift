@@ -66,12 +66,12 @@ private final class UsageStore: ObservableObject {
 
 // Design tokens: solid obsidian ledger, studio-emerald/ochre/crimson, zero blur/pills/card-walls.
 private enum Theme {
-    static let bg      = Color(red: 0.047, green: 0.047, blue: 0.055) // #0C0C0E
-    static let track   = Color(red: 0.118, green: 0.118, blue: 0.133) // #1E1E22
-    static let rule    = Color(red: 0.102, green: 0.102, blue: 0.118) // #1A1A1E
-    static let ink     = Color(red: 0.925, green: 0.925, blue: 0.937) // #ECECEF
+    static let bg      = Color.black                                  // #000000
+    static let track   = Color(red: 0.086, green: 0.086, blue: 0.094) // #161618
+    static let rule    = Color(red: 0.086, green: 0.086, blue: 0.094) // #161618
+    static let ink     = Color(red: 0.945, green: 0.945, blue: 0.953) // #F1F1F3
     static let sub     = Color(red: 0.620, green: 0.620, blue: 0.655) // #9E9EA7
-    static let muted   = Color(red: 0.455, green: 0.455, blue: 0.494) // #74747E
+    static let muted   = Color(red: 0.440, green: 0.440, blue: 0.478) // #70707A
     static let accent  = Color(red: 0.322, green: 0.659, blue: 0.471) // #52A878
     static let warn    = Color(red: 0.831, green: 0.580, blue: 0.227) // #D4943A
     static let crit    = Color(red: 0.851, green: 0.325, blue: 0.373) // #D9535F
@@ -325,7 +325,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         hv.layer?.cornerRadius = 12
         hv.layer?.masksToBounds = true
         hv.layer?.borderWidth = 0.5
-        hv.layer?.borderColor = NSColor.white.withAlphaComponent(0.06).cgColor
+        hv.layer?.borderColor = NSColor.white.withAlphaComponent(0.09).cgColor
         hosting = hv
 
         let p = InstantPanel(contentRect: NSRect(x: 0, y: 0, width: 680, height: 480),
