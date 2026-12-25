@@ -172,11 +172,14 @@ func paceFromReset(_ reset: Any?, windowSecs: Double) -> Double? {
     guard windowSecs > 0, let e = parseTS(reset) else { return nil }
     return paceFromRange(e - windowSecs, e)
 }
+func utcMonthBounds() -> (Date, Date) {
+    var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(secondsFromGMT: 0)!
+    let s = cal.date(from: cal.dateComponents([.year, .month], from: Date()))!
+    return (s, cal.date(byAdding: .month, value: 1, to: s)!)
+}
 func monthPacePct() -> Double {
-    let cal = Calendar.current, now = Date()
-    let s = cal.date(from: cal.dateComponents([.year, .month], from: now))!
-    let e = cal.date(byAdding: .month, value: 1, to: s)!
-    return min(max((now.timeIntervalSince1970 - s.timeIntervalSince1970) / (e.timeIntervalSince1970 - s.timeIntervalSince1970) * 100, 0), 100)
+    let (s, e) = utcMonthBounds()
+    return min(max((Date().timeIntervalSince1970 - s.timeIntervalSince1970) / (e.timeIntervalSince1970 - s.timeIntervalSince1970) * 100, 0), 100)
 }
 func fmtReset(_ v: Any?) -> String? {
     guard let ts = parseTS(v) else { return nil }
@@ -190,10 +193,8 @@ func fmtReset(_ v: Any?) -> String? {
     return h >= 1 ? (m % 60 > 0 ? "resets in \(h)h \(m % 60)m" : "resets in \(h)h") : "resets in \(max(1, m))m"
 }
 func nextMonthReset() -> String {
-    let cal = Calendar.current, now = Date()
-    let cur = cal.date(from: cal.dateComponents([.year, .month], from: now))!
-    let next = cal.date(byAdding: .month, value: 1, to: cur)!
-    return fmtReset(next.timeIntervalSince1970) ?? "resets next month"
+    let (_, e) = utcMonthBounds()
+    return fmtReset(e.timeIntervalSince1970) ?? "resets next month"
 }
 func fileSig(_ path: String, wal: Bool = false) -> String? {
     let fm = FileManager.default
@@ -376,7 +377,13 @@ func fetchDevin() async -> ProviderResult {
     let tag = [str(di, "accountDisplayName"), pi["isEnterprise"] as? Bool == true ? "Enterprise" : str(pi, "planName")].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     var q: [QuotaRow] = []
     let lim = num(ps["acuLimit"]) ?? num(ps["primaryAcuLimit"]) ?? 0, used = num(ps["acuConsumed"]) ?? 0
-    if lim > 0 { q.append(QuotaRow(label: "Cycle", usedPct: used / lim * 100, detail: "\(String(format: "%.2f", used)) / \(Int(lim)) ACUs", reset: fmtReset(ps["planEnd"]), pacePct: paceFromRange(ps["planStart"], ps["planEnd"]) ?? monthPacePct())) }
+    if lim > 0 {
+        let devinPace: Double = {
+            if let e = parseTS(ps["planEnd"]), abs(e - utcMonthBounds().1.timeIntervalSince1970) < 86_400 { return monthPacePct() }
+            return paceFromRange(ps["planStart"], ps["planEnd"]) ?? monthPacePct()
+        }()
+        q.append(QuotaRow(label: "Cycle", usedPct: used / lim * 100, detail: "\(String(format: "%.2f", used)) / \(Int(lim)) ACUs", reset: fmtReset(ps["planEnd"]), pacePct: devinPace))
+    }
     for (lbl, rk, tk, win) in [("Daily", "dailyQuotaRemainingPercent", "dailyQuotaResetAtUnix", 86400.0), ("Weekly", "weeklyQuotaRemainingPercent", "weeklyQuotaResetAtUnix", 604800.0)] {
         if let rem = num(ps[rk]) { q.append(pctRow(lbl, max(0, 100 - rem), ps[tk], pace: paceFromReset(ps[tk], windowSecs: win))) }
     }
