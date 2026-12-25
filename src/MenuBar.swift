@@ -66,12 +66,11 @@ private final class UsageStore: ObservableObject {
 
 // Design tokens: solid obsidian ledger, studio-emerald/ochre/crimson, zero blur/pills/card-walls.
 private enum Theme {
-    static let bg      = Color.black                                  // #000000
-    static let track   = Color(red: 0.086, green: 0.086, blue: 0.094) // #161618
-    static let rule    = Color(red: 0.086, green: 0.086, blue: 0.094) // #161618
-    static let ink     = Color(red: 0.945, green: 0.945, blue: 0.953) // #F1F1F3
-    static let sub     = Color(red: 0.620, green: 0.620, blue: 0.655) // #9E9EA7
-    static let muted   = Color(red: 0.440, green: 0.440, blue: 0.478) // #70707A
+    static let track   = Color.white.opacity(0.11)
+    static let rule    = Color.white.opacity(0.08)
+    static let ink     = Color.white.opacity(0.96)
+    static let sub     = Color.white.opacity(0.68)
+    static let muted   = Color.white.opacity(0.46)
     static let accent  = Color(red: 0.322, green: 0.659, blue: 0.471) // #52A878
     static let warn    = Color(red: 0.831, green: 0.580, blue: 0.227) // #D4943A
     static let crit    = Color(red: 0.851, green: 0.325, blue: 0.373) // #D9535F
@@ -199,9 +198,11 @@ private struct ProviderRow: View {
                                         }
                                         if let pace = q.pacePct, pace > 1, pace < 99 {
                                             let px = w * (pace / 100)
-                                            Rectangle().fill(Theme.bg).frame(width: 4, height: 11).position(x: px, y: 3.5)
                                             RoundedRectangle(cornerRadius: 0.75, style: .continuous)
-                                                .fill(Color.white.opacity(0.92)).frame(width: 1.5, height: 11).position(x: px, y: 3.5)
+                                                .fill(Color.white.opacity(0.95))
+                                                .frame(width: 1.75, height: 11)
+                                                .shadow(color: Color.black.opacity(0.85), radius: 1.5)
+                                                .position(x: px, y: 3.5)
                                         }
                                     }
                                 }.frame(height: 7)
@@ -292,7 +293,6 @@ private struct PopoverView: View {
         .padding(.top, 22)
         .padding(.bottom, 12)
         .frame(width: 680)
-        .background(Theme.bg)
     }
 }
 
@@ -321,12 +321,27 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         ProviderIcons.warmUp()
 
         let hv = NSHostingView(rootView: PopoverView(store: store))
-        hv.wantsLayer = true
-        hv.layer?.cornerRadius = 12
-        hv.layer?.masksToBounds = true
-        hv.layer?.borderWidth = 0.5
-        hv.layer?.borderColor = NSColor.white.withAlphaComponent(0.09).cgColor
+        hv.translatesAutoresizingMaskIntoConstraints = false
         hosting = hv
+
+        let container: NSView
+        if let glassCls = NSClassFromString("NSGlassEffectView") as? NSView.Type {
+            let g = glassCls.init(frame: NSRect(x: 0, y: 0, width: 680, height: 480))
+            g.setValue(CGFloat(20), forKey: "cornerRadius")
+            g.setValue(NSColor(calibratedWhite: 0.0, alpha: 0.72), forKey: "tintColor")
+            g.setValue(hv, forKey: "contentView")
+            container = g
+        } else {
+            let ve = NSVisualEffectView()
+            ve.material = .hudWindow; ve.blendingMode = .behindWindow; ve.state = .active
+            ve.wantsLayer = true; ve.layer?.cornerRadius = 16; ve.layer?.masksToBounds = true
+            ve.addSubview(hv)
+            NSLayoutConstraint.activate([
+                hv.topAnchor.constraint(equalTo: ve.topAnchor), hv.bottomAnchor.constraint(equalTo: ve.bottomAnchor),
+                hv.leadingAnchor.constraint(equalTo: ve.leadingAnchor), hv.trailingAnchor.constraint(equalTo: ve.trailingAnchor),
+            ])
+            container = ve
+        }
 
         let p = InstantPanel(contentRect: NSRect(x: 0, y: 0, width: 680, height: 480),
                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -334,7 +349,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true; p.hidesOnDeactivate = false; p.acceptsMouseMovedEvents = true
         p.level = .floating; p.animationBehavior = .none; p.isMovableByWindowBackground = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-        p.contentView = hv
+        p.contentView = container
         panel = p
 
         store.onUpdate = { [weak self] in self?.resizePanel(keepTop: true) }
