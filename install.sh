@@ -57,6 +57,7 @@ cat > "$PLIST" <<EOF
 ${ENV_BLOCK}
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><false/>
+    <key>ProcessType</key><string>Interactive</string>
     <key>StandardErrorPath</key><string>/tmp/ai-usage-bar.err.log</string>
 </dict></plist>
 EOF

@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 private enum ProviderIcons {
@@ -320,34 +321,45 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         ProviderIcons.warmUp()
 
+        let initRect = NSRect(x: 0, y: 0, width: 680, height: 480)
         let hv = NSHostingView(rootView: PopoverView(store: store))
-        hv.translatesAutoresizingMaskIntoConstraints = false
+        hv.frame = initRect
+        hv.autoresizingMask = [.width, .height]
         hosting = hv
 
         let container: NSView
         if let glassCls = NSClassFromString("NSGlassEffectView") as? NSView.Type {
-            let g = glassCls.init(frame: NSRect(x: 0, y: 0, width: 680, height: 480))
-            g.setValue(CGFloat(20), forKey: "cornerRadius")
-            g.setValue(NSColor(calibratedWhite: 0.0, alpha: 0.72), forKey: "tintColor")
+            let root = NSView(frame: initRect)
+            root.autoresizingMask = [.width, .height]
+            root.wantsLayer = true
+            root.layer?.cornerRadius = 18
+            root.layer?.cornerCurve = .continuous
+            root.layer?.masksToBounds = true
+
+            let g = glassCls.init(frame: initRect)
+            g.autoresizingMask = [.width, .height]
+            g.setValue(0 as Int, forKey: "style")
+            g.setValue(CGFloat(18), forKey: "cornerRadius")
+            g.setValue(NSColor(calibratedWhite: 0.0, alpha: 0.14), forKey: "tintColor")
+            if g.responds(to: Selector(("setEffectIsInteractive:"))) { g.setValue(false, forKey: "effectIsInteractive") }
             g.setValue(hv, forKey: "contentView")
-            container = g
+            root.addSubview(g)
+            container = root
         } else {
-            let ve = NSVisualEffectView()
+            let ve = NSVisualEffectView(frame: initRect)
+            ve.autoresizingMask = [.width, .height]
             ve.material = .hudWindow; ve.blendingMode = .behindWindow; ve.state = .active
-            ve.wantsLayer = true; ve.layer?.cornerRadius = 16; ve.layer?.masksToBounds = true
+            ve.wantsLayer = true; ve.layer?.cornerRadius = 18; ve.layer?.cornerCurve = .continuous; ve.layer?.masksToBounds = true
             ve.addSubview(hv)
-            NSLayoutConstraint.activate([
-                hv.topAnchor.constraint(equalTo: ve.topAnchor), hv.bottomAnchor.constraint(equalTo: ve.bottomAnchor),
-                hv.leadingAnchor.constraint(equalTo: ve.leadingAnchor), hv.trailingAnchor.constraint(equalTo: ve.trailingAnchor),
-            ])
             container = ve
         }
 
-        let p = InstantPanel(contentRect: NSRect(x: 0, y: 0, width: 680, height: 480),
+        let p = InstantPanel(contentRect: initRect,
                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         p.appearance = NSAppearance(named: .darkAqua)
-        p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true; p.hidesOnDeactivate = false; p.acceptsMouseMovedEvents = true
-        p.level = .floating; p.animationBehavior = .none; p.isMovableByWindowBackground = true
+        p.becomesKeyOnlyIfNeeded = false
+        p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = false; p.hidesOnDeactivate = false; p.acceptsMouseMovedEvents = true
+        p.level = .popUpMenu; p.animationBehavior = .none; p.isMovableByWindowBackground = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         p.contentView = container
         panel = p
@@ -355,6 +367,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         store.onUpdate = { [weak self] in self?.resizePanel(keepTop: true) }
         store.start()
         resizePanel(keepTop: false)
+
+        // Invisible WindowServer + GPU IOSurface warmup so first open never flashes black
+        p.alphaValue = 0; p.ignoresMouseEvents = true
+        p.orderBack(nil); p.displayIfNeeded(); CATransaction.flush(); p.orderOut(nil)
+        p.alphaValue = 1; p.ignoresMouseEvents = false
 
         signal(SIGUSR1, SIG_IGN)
         let sig = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
