@@ -67,10 +67,10 @@ private final class UsageStore: ObservableObject {
 
 // Design tokens: solid obsidian ledger, studio-emerald/ochre/crimson, zero blur/pills/card-walls.
 private enum Theme {
-    static let track   = Color.white.opacity(0.11)
-    static let rule    = Color.white.opacity(0.08)
+    static let track   = Color.black.opacity(0.32)
+    static let rule    = Color.white.opacity(0.13)
     static let ink     = Color.white.opacity(0.96)
-    static let sub     = Color.white.opacity(0.68)
+    static let sub     = Color.white.opacity(0.76)
     static let muted   = Color.white.opacity(0.46)
     static let accent  = Color(red: 0.322, green: 0.659, blue: 0.471) // #52A878
     static let warn    = Color(red: 0.831, green: 0.580, blue: 0.227) // #D4943A
@@ -303,15 +303,17 @@ private final class InstantPanel: NSPanel {
 }
 
 @MainActor
-private final class AppDelegate: NSObject, NSApplicationDelegate {
+private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panel: InstantPanel!
     private var hosting: NSHostingView<PopoverView>!
     private let store = UsageStore()
     private var activity: NSObjectProtocol?
     private var sigSource: DispatchSourceSignal?
-    private var clickMonitor: Any?
     private var keyMonitor: Any?
     private var lastToggle: Double = 0
+    private var shownAt: Double = 0
+    private var didActivateApp = false
+    private var dismissing = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -325,6 +327,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let hv = NSHostingView(rootView: PopoverView(store: store))
         hv.frame = initRect
         hv.autoresizingMask = [.width, .height]
+        hv.wantsLayer = true
+        hv.layer?.backgroundColor = NSColor.clear.cgColor
         hosting = hv
 
         let container: NSView
@@ -335,6 +339,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             root.layer?.cornerRadius = 18
             root.layer?.cornerCurve = .continuous
             root.layer?.masksToBounds = true
+            root.layer?.borderWidth = 1
+            root.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
 
             let g = glassCls.init(frame: initRect)
             g.autoresizingMask = [.width, .height]
@@ -350,12 +356,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             ve.autoresizingMask = [.width, .height]
             ve.material = .hudWindow; ve.blendingMode = .behindWindow; ve.state = .active
             ve.wantsLayer = true; ve.layer?.cornerRadius = 18; ve.layer?.cornerCurve = .continuous; ve.layer?.masksToBounds = true
+            ve.layer?.borderWidth = 1; ve.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
             ve.addSubview(hv)
             container = ve
         }
 
         let p = InstantPanel(contentRect: initRect,
                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.delegate = self
         p.appearance = NSAppearance(named: .darkAqua)
         p.becomesKeyOnlyIfNeeded = false
         p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = false; p.hidesOnDeactivate = false; p.acceptsMouseMovedEvents = true
@@ -386,11 +394,26 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         toggle(); return false
     }
 
-    func applicationDidBecomeActive(_ notification: Notification) { toggle() }
-
     func application(_ application: NSApplication, open urls: [URL]) { toggle() }
 
     func applicationDidHide(_ notification: Notification) { closePanel() }
+
+    func windowDidResignKey(_ notification: Notification) {
+        if dismissing || !panel.isVisible { return }
+        if Date().timeIntervalSince1970 - shownAt < 0.15 {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.dismissing, self.panel.isVisible else { return }
+                self.panel.makeKeyAndOrderFront(nil)
+                if !self.panel.isKeyWindow {
+                    self.didActivateApp = true
+                    NSApp.activate(ignoringOtherApps: true)
+                    self.panel.makeKeyAndOrderFront(nil)
+                }
+            }
+            return
+        }
+        closePanel()
+    }
 
     private func resizePanel(keepTop: Bool) {
         hosting.layoutSubtreeIfNeeded()
@@ -414,14 +437,20 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func openPanel() {
+        dismissing = false
+        didActivateApp = false
         lastToggle = Date().timeIntervalSince1970
+        shownAt = lastToggle
         centerOnActiveScreen()
-        panel.orderFrontRegardless()
-        panel.makeKey()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { NSApp.deactivate() }
-        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor in self?.closePanel() }
+        panel.makeKeyAndOrderFront(nil)
+        if !panel.isKeyWindow {
+            didActivateApp = true
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
         }
+        panel.displayIfNeeded()
+        CATransaction.flush()
+
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
             if ev.keyCode == 53 { self?.closePanel(); return nil }
             if ev.modifierFlags.contains(.command) {
@@ -435,15 +464,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func closePanel() {
         guard panel.isVisible else { return }
+        dismissing = true
         lastToggle = Date().timeIntervalSince1970
         panel.orderOut(nil)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { NSApp.deactivate() }
-        if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
+        if didActivateApp {
+            didActivateApp = false
+            NSApp.hide(nil)
+        }
         if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
     }
 
     private func toggle() {
-        guard Date().timeIntervalSince1970 - lastToggle > 0.30 else { return }
+        guard Date().timeIntervalSince1970 - lastToggle > 0.20 else { return }
         panel.isVisible ? closePanel() : openPanel()
     }
 }
