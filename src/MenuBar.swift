@@ -67,7 +67,7 @@ private final class UsageStore: ObservableObject {
 
 // Design tokens: solid obsidian ledger, studio-emerald/ochre/crimson, zero blur/pills/card-walls.
 private enum Theme {
-    static let track   = Color.black.opacity(0.32)
+    static let track   = Color.white.opacity(0.14)
     static let rule    = Color.white.opacity(0.13)
     static let ink     = Color.white.opacity(0.96)
     static let sub     = Color.white.opacity(0.76)
