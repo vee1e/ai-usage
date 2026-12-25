@@ -192,7 +192,10 @@ private struct ProviderRow: View {
                                                     let sw = max(3, w * (min(max(s.pct, 0), 100) / 100))
                                                     Rectangle().fill(segColor(s.color)).frame(width: sw)
                                                 }
-                                            }.frame(maxWidth: w, alignment: .leading).clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                                            }
+                                            .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                                            .frame(maxWidth: w, alignment: .leading)
+                                            .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
                                         } else {
                                             let f = cl > 0 ? max(3, w * (cl / 100)) : 0
                                             if f > 0 { RoundedRectangle(cornerRadius: 3, style: .continuous).fill(barColor(cl)).frame(width: min(w, f)) }
