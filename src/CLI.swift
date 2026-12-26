@@ -38,7 +38,7 @@ private func renderPretty(_ payload: UsagePayload, noColor: Bool) {
 
     let allQ = payload.providers.flatMap(\.quotas)
     let labelW = max(10, allQ.map(\.label.count).max() ?? 0), detailW = max(14, allQ.map(\.detail.count).max() ?? 0)
-    let dotCol = ["claude": "35", "devin": "36", "augment": "34", "codex": "32", "antigravity": "34", "grok": "37", "opencode": "35"]
+    let dotCol = ["claude": "35", "devin": "36", "augment": "34", "codex": "32", "antigravity": "34", "grok": "37", "opencode": "35", "commandcode": "33"]
 
     var lines: [String] = []
     for (i, r) in payload.providers.enumerated() {
@@ -80,12 +80,12 @@ struct AIUsageCLI {
         let args = Array(CommandLine.arguments.dropFirst())
         if args.contains("-h") || args.contains("--help") {
             print("""
-            ai-usage - native Swift CLI for Claude, Devin, Augment, Codex, Antigravity, Grok, and OpenCode
+            ai-usage - native Swift CLI for Claude, Devin, Augment, Codex, Antigravity, Grok, OpenCode, and Command Code
 
             Usage: ai-usage [options]
 
             Options:
-              --only <list>   Comma-separated providers (claude,devin,augment,codex,antigravity,grok,opencode)
+              --only <list>   Comma-separated providers (claude,devin,augment,codex,antigravity,grok,opencode,commandcode)
               --json          Output structured JSON
               --fresh, -f     Bypass 60s snapshot cache and fetch live
               --ttl <sec>     Cache TTL in seconds (default: 60, 0 = live)
@@ -94,6 +94,7 @@ struct AIUsageCLI {
 
             Environment:
               AUGMENT_MONTHLY_LIMIT_USD   Optional monthly USD cap for Augment percentage bar
+              COMMANDCODE_API_KEY         Optional Command Code API key (overrides ~/.config/opencode/opencode.json)
               AI_USAGE_TTL                Default cache TTL in seconds (default: 60)
             """)
             return

@@ -66,7 +66,7 @@ struct MetaCache: Codable {
 
 let HOME = FileManager.default.homeDirectoryForCurrentUser.path
 let FIREFOX_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:146.0) Gecko/20100101 Firefox/146.0"
-let ALL_IDS = ["claude", "devin", "augment", "codex", "antigravity", "grok", "opencode"]
+let ALL_IDS = ["claude", "devin", "augment", "codex", "antigravity", "grok", "opencode", "commandcode"]
 
 let CACHE_DIR: URL = {
     let base = ProcessInfo.processInfo.environment["XDG_CACHE_HOME"].map { URL(fileURLWithPath: $0) }
@@ -710,6 +710,84 @@ func fetchOpenCode(meta: MetaBox) async -> ProviderResult {
                           summary: q.isEmpty ? "No active quota windows" : nil, source: "opencode-go", ms: elapsed(t0))
 }
 
+// MARK: - 8. Command Code
+
+func resolveCommandCodeKey() -> String? {
+    if let env = ProcessInfo.processInfo.environment["COMMANDCODE_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
+        return env
+    }
+    if let oc = readJSONFile("\(HOME)/.config/opencode/opencode.json") {
+        if let k = str(obj(obj(oc, "providers"), "commandcode")?["settings"], "apiKey"), !k.isEmpty { return k }
+        if let k = str(obj(obj(oc, "provider"), "commandcode")?["options"], "apiKey"), !k.isEmpty { return k }
+    }
+    if let auth = readJSONFile("\(HOME)/.local/share/opencode/auth.json"),
+       let k = str(obj(auth, "commandcode"), "key"), !k.isEmpty {
+        return k
+    }
+    return nil
+}
+
+func fetchCommandCode() async -> ProviderResult {
+    let t0 = nowMs()
+    guard let key = resolveCommandCodeKey() else {
+        return errRes("commandcode", "Command Code", t0, "No Command Code API key found (set COMMANDCODE_API_KEY or configure opencode.json)")
+    }
+    let (code, res) = await httpJSON("https://api.commandcode.ai/alpha/billing/credits", headers: [
+        "Authorization": "Bearer \(key)", "Accept": "application/json", "User-Agent": "ai-usage/2.0"
+    ], timeout: 5)
+    guard let d = res as? JObj else {
+        return errRes("commandcode", "Command Code", t0, code == 0 ? "Could not reach Command Code API" : "HTTP \(code) from Command Code API")
+    }
+
+    let credits = obj(d, "credits")
+    let monthly = num(credits?["monthlyCredits"]) ?? 0
+    let purchased = num(credits?["purchasedCredits"]) ?? 0
+    let free = num(credits?["freeCredits"]) ?? 0
+    let totalCredits = monthly + purchased + free
+
+    let wl = obj(d, "windowLimits")
+    var q: [QuotaRow] = []
+    var anyExceeded = (wl?["exceeded"] as? Bool == true)
+    for (lbl, k, win) in [("5h", "fiveHour", 18000.0), ("Weekly", "weekly", 604800.0)] {
+        if let w = obj(wl, k), let cap = num(w["cap"]), cap > 0 {
+            let used = num(w["used"]) ?? 0
+            if w["exceeded"] as? Bool == true { anyExceeded = true }
+            let rts: Double? = {
+                guard let raw = num(w["resetAt"]), raw > 0 else { return nil }
+                return parseTS(raw)
+            }()
+            q.append(QuotaRow(
+                label: lbl,
+                usedPct: used / cap * 100,
+                detail: "\(fmtUsd(used)) / \(fmtUsd(cap))",
+                reset: rts.flatMap { fmtReset($0) },
+                resetTs: rts,
+                pacePct: rts.flatMap { paceFromReset($0, windowSecs: win) }
+            ))
+        }
+    }
+
+    let depleted = anyExceeded || (totalCredits <= 0 && credits?["belowThreshold"] as? Bool == true)
+    let tag = totalCredits > 0 ? "\(fmtUsd(totalCredits)) left" : nil
+    var subParts: [String] = []
+    if purchased > 0 || free > 0 {
+        if monthly > 0 { subParts.append("\(fmtUsd(monthly)) monthly") }
+        if purchased > 0 { subParts.append("\(fmtUsd(purchased)) purchased") }
+        if free > 0 { subParts.append("\(fmtUsd(free)) free") }
+    }
+    return ProviderResult(
+        id: "commandcode",
+        name: "Command Code",
+        tag: tag,
+        status: depleted ? "depleted" : "active",
+        quotas: q,
+        summary: q.isEmpty ? (totalCredits > 0 ? "\(fmtUsd(totalCredits)) remaining credits" : "No active quota windows") : nil,
+        subline: subParts.isEmpty ? nil : subParts.joined(separator: "  ·  "),
+        source: "commandcode-api",
+        ms: elapsed(t0)
+    )
+}
+
 // MARK: - Orchestrator
 
 func fastCachedPayload(only: Set<String>?, ttl: Double, t0: Double) -> UsagePayload? {
@@ -737,6 +815,7 @@ func fetchAll(only: Set<String>? = nil, fresh: Bool = false, ttl: Double = 60, m
                 case "codex": return (id, await fetchCodex(ff: ff, meta: meta))
                 case "antigravity": return (id, await fetchAntigravity())
                 case "grok": return (id, await fetchGrok(ff: ff, meta: meta))
+                case "commandcode": return (id, await fetchCommandCode())
                 default: return (id, await fetchOpenCode(meta: meta))
                 }
             }

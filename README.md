@@ -2,7 +2,7 @@
 
 # ai-usage
 
-**Check every coding-agent quota from one command or one menu bar click.** Track Claude, Devin, Augment Code, Codex (ChatGPT), Antigravity, Grok, and OpenCode together in one place.
+**Check every coding-agent quota from one command or one menu bar click.** Track Claude, Devin, Augment Code, Codex (ChatGPT), Antigravity, Grok, OpenCode, and Command Code together in one place.
 
 </div>
 
@@ -93,17 +93,19 @@ All providers fetch in parallel with individual timeouts so one slow or unconfig
 | `antigravity` | T3 Code cache (`~/.local/t3/caches/antigravity.json`) when fresh (<20m), fallback to `agy usage --json` | Gemini 5-hour and weekly windows, reset times |
 | `grok` | Firefox `grok.com` cookies (`/rest/grok/credits`, cached `/rest/subscriptions`, fallback `/rest/rate-limits`) + unexpired T3 Code cache | Plan tier, unified weekly/monthly multi-color segmented bar (Chat, Build, Grok Bot, etc.), and reset date |
 | `opencode` | `~/.local/share/opencode/auth.json` (`opencode-go` API) | Go 5-hour/weekly quotas if subscribed, or subscription-ended status |
+| `commandcode` | `COMMANDCODE_API_KEY` or `~/.config/opencode/opencode.json` (`api.commandcode.ai/alpha/billing/credits`) | Remaining monthly/purchased/free credits, 5-hour and weekly USD window caps, reset times |
 
 ## CLI
 
 | Flag / env var | Meaning |
 |---|---|
-| `--only <list>` | Comma-separated subset of providers (`claude,devin,augment,codex,antigravity,grok,opencode`) |
+| `--only <list>` | Comma-separated subset of providers (`claude,devin,augment,codex,antigravity,grok,opencode,commandcode`) |
 | `--json` | Emit structured JSON (`elapsedMs` + `providers[]`) |
 | `--fresh`, `-f` | Bypass the 60s snapshot cache and fetch live from all providers |
 | `--ttl <sec>` | Override snapshot cache TTL in seconds (`0` = always live, default `60`) |
 | `--no-color` | Strip ANSI colors (also automatic when piped or when `NO_COLOR` is set) |
 | `AUGMENT_MONTHLY_LIMIT_USD` | Optional monthly USD cap for Augment's percentage bar (overrides `~/.config/ai-usage/config.json`) |
+| `COMMANDCODE_API_KEY` | Optional Command Code API key (overrides `~/.config/opencode/opencode.json` and `auth.json`) |
 | `AI_USAGE_TTL` | Default snapshot cache TTL in seconds (default `60`) |
 
 ## Menu bar
