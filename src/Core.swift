@@ -173,6 +173,12 @@ func paceFromReset(_ reset: Any?, windowSecs: Double) -> Double? {
     guard windowSecs > 0, let e = parseTS(reset) else { return nil }
     return paceFromRange(e - windowSecs, e)
 }
+func paceFromMonthlyReset(_ reset: Any?) -> Double? {
+    guard let e = parseTS(reset) else { return nil }
+    var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(secondsFromGMT: 0)!
+    guard let s = cal.date(byAdding: .month, value: -1, to: Date(timeIntervalSince1970: e)) else { return nil }
+    return paceFromRange(s.timeIntervalSince1970, e)
+}
 func utcMonthBounds() -> (Date, Date) {
     var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(secondsFromGMT: 0)!
     let s = cal.date(from: cal.dateComponents([.year, .month], from: Date()))!
@@ -685,28 +691,28 @@ func fetchGrok(ff: FirefoxCookies, meta: MetaBox) async -> ProviderResult {
 
 // MARK: - 7. OpenCode
 
-func fetchOpenCode(meta: MetaBox) async -> ProviderResult {
+func fetchOpenCode() async -> ProviderResult {
     let t0 = nowMs()
     guard let key = str(obj(readJSONFile("\(HOME)/.local/share/opencode/auth.json"), "opencode-go"), "key"), !key.isEmpty else {
         return ProviderResult(id: "opencode", name: "OpenCode", tag: "Go", status: "ended", quotas: [], summary: "No active subscription", source: "opencode-go", ms: elapsed(t0))
     }
-    let nk = "oc-go-ended:\(fnv(key))"
-    if let ts = meta.read({ $0.neg[nk] }), Date().timeIntervalSince1970 - ts < 3600 {
-        return ProviderResult(id: "opencode", name: "OpenCode", tag: "Go", status: "ended", quotas: [], summary: "Subscription ended", source: "opencode-go", ms: elapsed(t0))
-    }
-    let (code, res) = await httpJSON("https://opencode.ai/zen/go/v1/usage", headers: ["Authorization": "Bearer \(key)", "Accept": "application/json", "User-Agent": "ai-usage/2.0"], timeout: 3)
+    let (code, res) = await httpJSON("https://opencode.ai/zen/go/v1/usage", headers: ["Authorization": "Bearer \(key)", "Accept": "application/json", "User-Agent": "ai-usage/2.0"], timeout: 5)
     if code == 403 {
-        meta.write { $0.neg[nk] = Date().timeIntervalSince1970 }
         return ProviderResult(id: "opencode", name: "OpenCode", tag: "Go", status: "ended", quotas: [], summary: "Subscription ended", source: "opencode-go", ms: elapsed(t0))
     }
     guard let go = res as? JObj else {
         return errRes("opencode", "OpenCode", t0, code == 0 ? "Could not reach OpenCode API" : "HTTP \(code) from OpenCode API", tag: "Go")
     }
+    let usage = obj(go, "usage") ?? go
     var q: [QuotaRow] = []
-    for (lbl, k, win) in [("5h", "fiveHour", 18000.0), ("Weekly", "weekly", 604800.0)] {
-        if let w = obj(go, k), let pct = num(w["usedPercent"]) { q.append(pctRow(lbl, pct, w["resetsAt"], pace: paceFromReset(w["resetsAt"], windowSecs: win))) }
+    var depleted = false
+    for (lbl, keys, win) in [("5h", ["rolling", "fiveHour"], 18000.0 as Double?), ("Weekly", ["weekly"], 604800.0), ("Monthly", ["monthly"], nil)] {
+        guard let w = keys.compactMap({ obj(usage, $0) }).first, let pct = num(w["percent"]) ?? num(w["usedPercent"]) else { continue }
+        if str(w, "status") == "rate-limited" || pct >= 100 { depleted = true }
+        let pace = win.flatMap { paceFromReset(w["resetsAt"], windowSecs: $0) } ?? paceFromMonthlyReset(w["resetsAt"])
+        q.append(pctRow(lbl, pct, w["resetsAt"], pace: pace))
     }
-    return ProviderResult(id: "opencode", name: "OpenCode", tag: "Go", status: "active", quotas: q,
+    return ProviderResult(id: "opencode", name: "OpenCode", tag: "Go", status: depleted ? "depleted" : "active", quotas: q,
                           summary: q.isEmpty ? "No active quota windows" : nil, source: "opencode-go", ms: elapsed(t0))
 }
 
@@ -816,7 +822,7 @@ func fetchAll(only: Set<String>? = nil, fresh: Bool = false, ttl: Double = 60, m
                 case "antigravity": return (id, await fetchAntigravity())
                 case "grok": return (id, await fetchGrok(ff: ff, meta: meta))
                 case "commandcode": return (id, await fetchCommandCode())
-                default: return (id, await fetchOpenCode(meta: meta))
+                default: return (id, await fetchOpenCode())
                 }
             }
         }

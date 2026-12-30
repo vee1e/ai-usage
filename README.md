@@ -92,7 +92,7 @@ All providers fetch in parallel with individual timeouts so one slow or unconfig
 | `codex` | Firefox `chatgpt.com` cookies (cached JWT from `/api/auth/session` -> `/backend-api/wham/usage`) | Plan tier, 5-hour and weekly Codex/ChatGPT windows, reset times |
 | `antigravity` | T3 Code cache (`~/.local/t3/caches/antigravity.json`) when fresh (<20m), fallback to `agy usage --json` | Gemini 5-hour and weekly windows, reset times |
 | `grok` | Firefox `grok.com` cookies (`/rest/grok/credits`, cached `/rest/subscriptions`, fallback `/rest/rate-limits`) + unexpired T3 Code cache | Plan tier, unified weekly/monthly multi-color segmented bar (Chat, Build, Grok Bot, etc.), and reset date |
-| `opencode` | `~/.local/share/opencode/auth.json` (`opencode-go` API) | Go 5-hour/weekly quotas if subscribed, or subscription-ended status |
+| `opencode` | `~/.local/share/opencode/auth.json` (`opencode-go` API) | Go 5-hour/weekly/monthly quotas if subscribed, or subscription-ended status |
 | `commandcode` | `COMMANDCODE_API_KEY` or `~/.config/opencode/opencode.json` (`api.commandcode.ai/alpha/billing/credits`) | Remaining monthly/purchased/free credits, 5-hour and weekly USD window caps, reset times |
 
 ## CLI
